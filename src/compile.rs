@@ -10,7 +10,7 @@ use std::{
 };
 
 const IR_SCHEMA_VERSION: u32 = 1;
-const ENGINE_VERSION: &str = "oneshot-1";
+const ENGINE_VERSION: &str = "sf4-zone-engine-1";
 const ABI_VERSION: u32 = 1;
 const MAX_IR_JSON_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL_SAMPLE_WAV_BYTES: u64 = 512 * 1024 * 1024;
@@ -24,8 +24,10 @@ static STAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub struct CompileOptions {
     pub selection_index: Option<usize>,
     pub zone_index: Option<usize>,
+    pub all_zones: bool,
     pub approximate: bool,
     pub ignore_loop: bool,
+    pub downmix_stereo: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -33,6 +35,8 @@ pub struct CompilePlan {
     pub ir_schema_version: u32,
     pub selection_index: usize,
     pub zone_index: usize,
+    pub zone_count: usize,
+    pub available_zone_count: usize,
     pub selection_kind: String,
     pub selection_name: String,
     pub selected_percussion_note: Option<u8>,
@@ -50,6 +54,15 @@ pub struct CompilePlan {
     pub plugin_id: String,
     pub approximation_required: bool,
     pub ignored_features: Vec<String>,
+    pub supported_generators: Vec<u16>,
+    pub unsupported_generators: Vec<u16>,
+    pub loop_modes: Vec<String>,
+    pub embedded_unique_samples: usize,
+    pub max_simultaneous_layers: usize,
+    pub max_process_block_frames: u32,
+    pub max_embedded_pcm_bytes: u64,
+    pub max_module_bytes: u64,
+    pub max_guest_memory_bytes: u64,
     pub warnings: Vec<String>,
 }
 
@@ -313,12 +326,27 @@ struct LoadedIr {
     scale_tuning: f64,
     tuning_cents: f64,
     attenuation: f64,
+    sample_mode: u16,
+    effective_loop_range: Option<[u32; 2]>,
+    envelope: [f64; 6],
+    envelope_enabled: bool,
     ignored_features: Vec<String>,
     warnings: Vec<String>,
 }
 
 impl LoadedIr {
     fn load(root: &Path, options: &CompileOptions) -> Result<Self, String> {
+        if options.all_zones {
+            return Err(
+                "--all-zones is not implemented in this build; select one Zone with --zone-index"
+                    .into(),
+            );
+        }
+        if options.downmix_stereo {
+            return Err(
+                "--downmix-stereo is not implemented; linked/Stereo Zones are rejected".into(),
+            );
+        }
         let root_meta = fs::symlink_metadata(root)
             .map_err(|error| format!("cannot inspect IR directory: {error}"))?;
         if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
@@ -546,17 +574,24 @@ impl LoadedIr {
             ));
         }
         let mode = generator_sample_mode(&zone).unwrap_or(0);
-        if mode & !0b11 != 0 || (mode & 0b10 != 0 && mode & 0b01 == 0) {
+        if !matches!(mode, 0 | 1 | 3) {
             return Err(format!(
                 "selected Zone has invalid or unsupported Sample Modes flags: {mode}"
             ));
         }
-        if mode & 1 != 0 {
-            if options.ignore_loop {
-                ignored_features
-                    .insert("Sample loop is explicitly ignored; playback is one-shot".to_owned());
-            } else {
-                return Err("selected Sample has a Loop mode; pass --ignore-loop --approximate to accept one-shot playback".into());
+        // IR v1 records loop positions relative to effective Sample Start.
+        let mut effective_loop_range = zone.effective_loop_range;
+        if mode != 0 && options.ignore_loop {
+            ignored_features
+                .insert("Sample loop is explicitly ignored; playback is one-shot".to_owned());
+            effective_loop_range = None;
+        } else if mode != 0 {
+            let range =
+                effective_loop_range.ok_or("looping Sample Mode has no resolved Loop Range")?;
+            if range[0] >= range[1] || range[1] > effective_frames {
+                return Err(
+                    "resolved Sample Loop Range is invalid for the effective Sample".into(),
+                );
             }
         }
         if zone.sample_header.sample_type != "mono" {
@@ -576,6 +611,29 @@ impl LoadedIr {
         if !options.approximate {
             return Err("the one-shot engine omits the SF2 default Modulator set; pass --approximate to explicitly accept this non-full-SF2 rendering".into());
         }
+        let envelope_enabled = (33..=38).any(|operator| generator_value(&zone, operator).is_some());
+        let sustain_cb = generator_value(&zone, 37).unwrap_or(0);
+        if !(0..=1440).contains(&sustain_cb) {
+            return Err(
+                "Volume Envelope Sustain is outside the supported 0..=1440 centibel range".into(),
+            );
+        }
+        let envelope = [
+            timecents_seconds(generator_value(&zone, 33).unwrap_or(-12_000))?,
+            timecents_seconds(generator_value(&zone, 34).unwrap_or(-12_000))?,
+            timecents_seconds(generator_value(&zone, 35).unwrap_or(-12_000))?,
+            timecents_seconds(generator_value(&zone, 36).unwrap_or(-12_000))?,
+            f64::from(sustain_cb),
+        ];
+        let release = timecents_seconds(generator_value(&zone, 38).unwrap_or(-12_000))?;
+        let envelope = [
+            envelope[0],
+            envelope[1],
+            envelope[2],
+            envelope[3],
+            envelope[4],
+            release,
+        ];
         let mut warnings = manifest.warnings.clone();
         warnings.extend(manifest.unsupported_features.iter().cloned());
         warnings.extend([
@@ -599,6 +657,10 @@ impl LoadedIr {
             scale_tuning,
             tuning_cents,
             attenuation,
+            sample_mode: if options.ignore_loop { 0 } else { mode },
+            effective_loop_range,
+            envelope,
+            envelope_enabled,
             ignored_features: ignored_features.into_iter().collect(),
             warnings,
         })
@@ -700,7 +762,7 @@ fn make_plan(
         guest_source_sha256: &guest_source_sha256,
         rustc_version,
         target,
-        approximation_mode: "one-shot-explicit-approximation-v1",
+        approximation_mode: "sf4-zone-engine-1-explicit-approximation",
         ignore_loop: options.ignore_loop,
         abi_version: ABI_VERSION,
     };
@@ -711,10 +773,30 @@ fn make_plan(
         return Err("generated Plugin ID is outside the ABI v1 identifier limit".into());
     }
     let pcm_bytes = loaded.sample_pcm.len() as u64;
+    let supported_generators = loaded
+        .zone
+        .generator_resolution_inputs
+        .iter()
+        .filter(|item| supported_generator(item.operator))
+        .map(|item| item.operator)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let unsupported_generators = loaded
+        .zone
+        .generator_resolution_inputs
+        .iter()
+        .filter(|item| !supported_generator(item.operator))
+        .map(|item| item.operator)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     Ok(CompilePlan {
         ir_schema_version: IR_SCHEMA_VERSION,
         selection_index: loaded.selection_index,
         zone_index: loaded.zone_index,
+        zone_count: 1,
+        available_zone_count: loaded.selection.zones.len(),
         selection_kind: loaded.selection.kind.clone(),
         selection_name: loaded.selection.name.clone(),
         selected_percussion_note: loaded.selected_percussion_note,
@@ -733,6 +815,20 @@ fn make_plan(
         plugin_id,
         approximation_required: true,
         ignored_features: loaded.ignored_features.clone(),
+        supported_generators,
+        unsupported_generators,
+        loop_modes: vec![match loaded.sample_mode {
+            0 => "no_loop".into(),
+            1 => "continuous_loop".into(),
+            3 => "loop_until_release".into(),
+            _ => "invalid".into(),
+        }],
+        embedded_unique_samples: 1,
+        max_simultaneous_layers: 1,
+        max_process_block_frames: 4096,
+        max_embedded_pcm_bytes: MAX_EMBEDDED_PCM_BYTES,
+        max_module_bytes: MAX_MODULE_BYTES,
+        max_guest_memory_bytes: MAX_GUEST_MEMORY_BYTES,
         warnings: loaded.warnings.clone(),
     })
 }
@@ -850,7 +946,7 @@ fn build_bundle(
             }],
         },
         parameters: Vec::new(),
-        capabilities: vec!["source", "one_shot_sample_playback"],
+        capabilities: vec!["source", "sf2_zone_sample_playback"],
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
     let manifest_sha256 = hash_bytes(&manifest_bytes);
@@ -878,7 +974,7 @@ fn build_bundle(
         abi_version: ABI_VERSION,
         target: "wasm32-unknown-unknown".into(),
         rustc_version: rustc_version.to_owned(),
-        approximation_mode: "one-shot-explicit-approximation-v1".into(),
+        approximation_mode: "sf4-zone-engine-1-explicit-approximation".into(),
         ignored_features: plan.ignored_features.clone(),
         note_duration_contract: "Host frames determine output extent. The Plugin cannot extend the Note or Project tail; bind frames to gate_frames plus a Release Envelope when the Sample should continue through release.".into(),
     };
@@ -900,7 +996,7 @@ fn build_bundle(
 fn write_guest_data(loaded: &LoadedIr, source_dir: &Path) -> Result<(), String> {
     write_new(source_dir.join("sample.raw"), &loaded.sample_pcm)?;
     let constants = format!(
-        "pub const PCM_BITS: u8 = {};\npub const PCM_SAMPLE_RATE: u32 = {};\npub const PCM_FRAMES: u32 = {};\npub const ROOT_KEY: f64 = {:.17};\npub const SCALE_TUNING: f64 = {:.17};\npub const TUNING_CENTS: f64 = {:.17};\npub const ATTENUATION: f64 = {:.17};\npub const VELOCITY_RANGE: [u8; 2] = [{}, {}];\npub const KEY_RANGE: [u8; 2] = [{}, {}];\npub static PCM: &[u8] = include_bytes!(\"sample.raw\");\n",
+        "pub const PCM_BITS: u8 = {};\npub const PCM_SAMPLE_RATE: u32 = {};\npub const PCM_FRAMES: u32 = {};\npub const ROOT_KEY: f64 = {:.17};\npub const SCALE_TUNING: f64 = {:.17};\npub const TUNING_CENTS: f64 = {:.17};\npub const ATTENUATION: f64 = {:.17};\npub const VELOCITY_RANGE: [u8; 2] = [{}, {}];\npub const KEY_RANGE: [u8; 2] = [{}, {}];\npub const SAMPLE_MODE: u16 = {};\npub const LOOP_RANGE: [u32; 2] = [{}, {}];\npub const ENVELOPE_ENABLED: bool = {};\npub const ENVELOPE_SECONDS: [f64; 6] = [{:.17}, {:.17}, {:.17}, {:.17}, {:.17}, {:.17}];\npub static PCM: &[u8] = include_bytes!(\"sample.raw\");\n",
         loaded.sample.pcm_bits,
         loaded.sample.sample_rate,
         loaded.zone.effective_sample_range[1] - loaded.zone.effective_sample_range[0],
@@ -912,6 +1008,16 @@ fn write_guest_data(loaded: &LoadedIr, source_dir: &Path) -> Result<(), String> 
         loaded.zone.velocity_range[1],
         loaded.zone.key_range[0],
         loaded.zone.key_range[1],
+        loaded.sample_mode,
+        loaded.effective_loop_range.map_or(0, |range| range[0]),
+        loaded.effective_loop_range.map_or(0, |range| range[1]),
+        loaded.envelope_enabled,
+        loaded.envelope[0],
+        loaded.envelope[1],
+        loaded.envelope[2],
+        loaded.envelope[3],
+        loaded.envelope[4],
+        loaded.envelope[5],
     );
     write_new(source_dir.join("embedded.rs"), constants.as_bytes())
 }
@@ -1198,8 +1304,21 @@ fn generator_sample_mode(zone: &IrZone) -> Option<u16> {
 fn supported_generator(operator: u16) -> bool {
     matches!(
         operator,
-        0..=4 | 12 | 41 | 43 | 44 | 45 | 48 | 50 | 51 | 52 | 53 | 54 | 56 | 58
+        0..=4 | 12 | 33..=38 | 41 | 43 | 44 | 45 | 48 | 50 | 51 | 52 | 53 | 54 | 56 | 58
     )
+}
+
+fn timecents_seconds(value: i32) -> Result<f64, String> {
+    if !(-12_000..=5_000).contains(&value) {
+        return Err(format!(
+            "Volume Envelope timecents value {value} is outside supported bounds"
+        ));
+    }
+    let seconds = 2.0_f64.powf(f64::from(value) / 1200.0);
+    if !seconds.is_finite() || seconds > 120.0 {
+        return Err("Volume Envelope stage exceeds the 120-second compiler limit".into());
+    }
+    Ok(if value <= -12_000 { 0.0 } else { seconds })
 }
 
 fn guest_source_hash() -> Result<String, String> {
@@ -1444,6 +1563,8 @@ mod tests {
         let options = CompileOptions {
             selection_index: None,
             zone_index: None,
+            all_zones: false,
+            downmix_stereo: false,
             approximate: true,
             ignore_loop: false,
         };
@@ -1504,6 +1625,8 @@ mod tests {
             &CompileOptions {
                 selection_index: None,
                 zone_index: None,
+                all_zones: false,
+                downmix_stereo: false,
                 approximate: true,
                 ignore_loop: false,
             },
@@ -1546,6 +1669,8 @@ mod tests {
             &CompileOptions {
                 selection_index: None,
                 zone_index: None,
+                all_zones: false,
+                downmix_stereo: false,
                 approximate: true,
                 ignore_loop: false,
             },
@@ -1554,12 +1679,14 @@ mod tests {
     }
 
     #[test]
-    fn planning_reports_approximation_and_loop_requires_explicit_ignore() {
+    fn planning_reports_supported_loop_and_explicit_ignore() {
         let source = TempDir::new().unwrap();
         synthetic_ir(source.path(), &[0, 100, 0]).unwrap();
         let options = CompileOptions {
             selection_index: None,
             zone_index: None,
+            all_zones: false,
+            downmix_stereo: false,
             approximate: false,
             ignore_loop: false,
         };
@@ -1579,15 +1706,18 @@ mod tests {
         for path in [&manifest_path, &instruments_path] {
             let mut document: serde_json::Value =
                 serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            document["selections"][0]["zones"][0]["effective_loop_range"] =
+                serde_json::json!([0, 3]);
             document["selections"][0]["zones"][0]["instrument_local_generators"]
                 .as_array_mut()
                 .unwrap()
                 .push(serde_json::json!({"operator":54,"amount":{"kind":"signed","value":1}}));
             fs::write(path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
         }
-        assert!(plan(source.path(), &options)
-            .unwrap_err()
-            .contains("--ignore-loop --approximate"));
+        assert_eq!(
+            plan(source.path(), &options).unwrap().loop_modes,
+            ["continuous_loop"]
+        );
         let accepted = CompileOptions {
             approximate: true,
             ignore_loop: true,
@@ -1598,6 +1728,33 @@ mod tests {
             .ignored_features
             .iter()
             .any(|feature| feature.contains("explicitly ignored")));
+    }
+
+    #[test]
+    fn unsupported_multizone_and_stereo_requests_fail_closed() {
+        let source = TempDir::new().unwrap();
+        synthetic_ir(source.path(), &[0, 100, -100]).unwrap();
+        let all_zones = CompileOptions {
+            selection_index: None,
+            zone_index: None,
+            all_zones: true,
+            approximate: true,
+            ignore_loop: false,
+            downmix_stereo: false,
+        };
+        assert!(LoadedIr::load(source.path(), &all_zones)
+            .err()
+            .unwrap()
+            .contains("--all-zones is not implemented"));
+        let downmix = CompileOptions {
+            downmix_stereo: true,
+            all_zones: false,
+            ..all_zones
+        };
+        assert!(LoadedIr::load(source.path(), &downmix)
+            .err()
+            .unwrap()
+            .contains("--downmix-stereo is not implemented"));
     }
 
     #[test]
@@ -1618,6 +1775,8 @@ mod tests {
             &CompileOptions {
                 selection_index: None,
                 zone_index: None,
+                all_zones: false,
+                downmix_stereo: false,
                 approximate: true,
                 ignore_loop: false,
             },
@@ -1675,6 +1834,8 @@ mod tests {
             &CompileOptions {
                 selection_index: None,
                 zone_index: None,
+                all_zones: false,
+                downmix_stereo: false,
                 approximate: true,
                 ignore_loop: false,
             },
@@ -1760,6 +1921,8 @@ mod tests {
             &CompileOptions {
                 selection_index: None,
                 zone_index: None,
+                all_zones: false,
+                downmix_stereo: false,
                 approximate: true,
                 ignore_loop: false,
             },
@@ -1825,6 +1988,8 @@ mod tests {
             &CompileOptions {
                 selection_index: None,
                 zone_index: None,
+                all_zones: false,
+                downmix_stereo: false,
                 approximate: true,
                 ignore_loop: false,
             },

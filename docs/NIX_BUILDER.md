@@ -30,7 +30,9 @@ The output of `mkSoundFontPlugin` contains `bundle/plugin.json`,
 `selection-plan.json`. The derivation validates the SoundFont with `inspect`,
 extracts an IR, runs a compiler plan, compiles the selected one-shot Source,
 checks the Bundle manifest/module hashes and only then publishes the Bundle in
-its output. Work IR and intermediate WAVs remain in the derivation build
+its output. The current SF4 playback engine remains single-Zone: multi-Zone
+Layering and stereo downmix are not available through this API and are rejected
+by the Compiler. Work IR and intermediate WAVs remain in the derivation build
 directory. Compiler Guest source and the pinned Rust 1.85.1 toolchain come from
 the existing `functone-sf2` package; Guest compilation is locked and offline.
 

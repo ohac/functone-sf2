@@ -1,6 +1,6 @@
 # functone-sf2
 
-`functone-sf2` is a native Rust CLI for bounded SoundFont 2 analysis, deterministic instrument/sample extraction, and SF2 IR v1 to one-shot WASM Source Plugin compilation.
+`functone-sf2` is a native Rust CLI for bounded SoundFont 2 analysis, deterministic instrument/sample extraction, and SF2 IR v1 to WASM Source Plugin compilation.
 
 ```sh
 functone-sf2 inspect bank.sf2 --json
@@ -40,12 +40,15 @@ compressed content are rejected rather than silently converted.
 
 See [Roadmap](docs/ROADMAP.md) and [IR v1](docs/IR_V1.md).
 
-SF2 compilation selects exactly one IR sound and Zone. It requires the explicit
-`--approximate` acknowledgement because SF2 default Modulators and complete
-playback behavior are not implemented. Loop playback is rejected unless
-`--ignore-loop` is also requested. See [One-shot Plugin v1](docs/ONE_SHOT_PLUGIN_V1.md)
-for the supported conversion, resource limits, note-duration behavior, and known
-differences from complete SF2 playback.
+The current SF4 increment still compiles exactly one IR sound and Zone. It adds
+continuous and loop-until-release playback and basic Volume Envelope stages.
+Multi-Zone switching/layers and stereo downmix are not implemented;
+`--all-zones` and `--downmix-stereo` fail explicitly. `--approximate` remains
+required because the Modulator matrix and complete SF2 behavior are not
+implemented. See [SF4 Playback Engine v1](docs/PLAYBACK_ENGINE_SF4_V1.md) and
+[SF4 Completion](docs/SF4_COMPLETION.md) for verified behavior and remaining
+work. [One-shot Plugin v1](docs/ONE_SHOT_PLUGIN_V1.md) remains the historical
+SF2 conversion contract.
 
 ### Nix Builder (SF3)
 

@@ -178,23 +178,49 @@ pub extern "C" fn functone_process(ptr: u32, len: u32) -> u32 {
     let gain = if in_zone { velocity * embedded::ATTENUATION } else { 0.0 };
     for frame in 0..request.frame_count {
         let absolute = u128::from(request.start_frame) + u128::from(frame);
-        let position = absolute.checked_mul(u128::from(increment));
-        let index = position
-            .map(|value| value >> 32)
-            .filter(|value| *value < u128::from(embedded::PCM_FRAMES));
-        let sample = if index.is_none() || gain == 0.0 {
+        if absolute > u128::from(u64::MAX) {
+            return StatusV1::InvalidRequest as u32;
+        }
+        let position = playback_position(
+            absolute,
+            request.context.gate_frames,
+            increment,
+            embedded::SAMPLE_MODE,
+            embedded::LOOP_RANGE,
+        );
+        let index = position.and_then(|value| {
+            (value >> 32 < u128::from(embedded::PCM_FRAMES)).then_some(value >> 32)
+        });
+        let env = if embedded::ENVELOPE_ENABLED {
+            envelope_gain(
+                absolute as u64,
+                request.context.gate_frames,
+                request.context.sample_rate,
+                embedded::ENVELOPE_SECONDS,
+            )
+        } else {
+            1.0
+        };
+        let sample = if index.is_none() || gain == 0.0 || env == 0.0 {
             0
         } else {
             let position = position.expect("checked position is present");
             let index = index.expect("checked sample index is present") as u64;
-            let next = (index + 1).min(u64::from(embedded::PCM_FRAMES) - 1);
+            let next = next_sample_index(
+                index,
+                absolute as u64,
+                request.context.gate_frames,
+                embedded::SAMPLE_MODE,
+                embedded::LOOP_RANGE,
+                embedded::PCM_FRAMES,
+            );
             let fraction = position as u32;
             let a = i128::from(read_pcm(index as usize));
             let b = i128::from(read_pcm(next as usize));
             let numerator = a * (i128::from(u32::MAX) + 1 - i128::from(fraction))
                 + b * i128::from(fraction);
             let interpolated = divide_ties_even(numerator, 1_i128 << 32);
-            let linear = (interpolated as f64) / 268_435_456.0 * gain;
+            let linear = (interpolated as f64) / 268_435_456.0 * gain * env;
             match quantize_q4_28(linear) {
                 Ok(value) => value,
                 Err(_) => return StatusV1::PluginError as u32,
@@ -205,6 +231,90 @@ pub extern "C" fn functone_process(ptr: u32, len: u32) -> u32 {
         }
     }
     StatusV1::Ok as u32
+}
+
+fn playback_position(
+    absolute: u128,
+    gate_frames: u64,
+    increment: u64,
+    mode: u16,
+    loop_range: [u32; 2],
+) -> Option<u128> {
+    let raw = absolute.checked_mul(u128::from(increment))?;
+    if mode == 0 {
+        return Some(raw);
+    }
+    let loop_start = u128::from(loop_range[0]) << 32;
+    let loop_end = u128::from(loop_range[1]) << 32;
+    let length = loop_end.checked_sub(loop_start)?;
+    if length == 0 {
+        return None;
+    }
+    if mode == 1 || absolute < u128::from(gate_frames) {
+        return Some(if raw >= loop_end {
+            loop_start + (raw - loop_start) % length
+        } else {
+            raw
+        });
+    }
+    let gate_position = u128::from(gate_frames).checked_mul(u128::from(increment))?;
+    let release_start = if gate_position >= loop_end {
+        loop_start + (gate_position - loop_start) % length
+    } else {
+        gate_position
+    };
+    release_start.checked_add(
+        (absolute - u128::from(gate_frames)).checked_mul(u128::from(increment))?,
+    )
+}
+
+fn next_sample_index(
+    index: u64,
+    frame: u64,
+    gate_frames: u64,
+    mode: u16,
+    loop_range: [u32; 2],
+    pcm_frames: u32,
+) -> u64 {
+    let next = index.saturating_add(1);
+    if mode != 0 {
+        let loop_start = u64::from(loop_range[0]);
+        let loop_end = u64::from(loop_range[1]);
+        if next >= loop_end {
+            if mode == 1 || frame < gate_frames {
+                return loop_start;
+            }
+        }
+    }
+    next.min(u64::from(pcm_frames).saturating_sub(1))
+}
+
+fn envelope_gain(frame: u64, gate_frames: u64, sample_rate: u32, envelope: [f64; 6]) -> f64 {
+    let [delay, attack, hold, decay, sustain_cb, release] = envelope;
+    let t = frame as f64 / f64::from(sample_rate);
+    let sustain = 10.0_f64.powf(-sustain_cb / 200.0);
+    let level_at = |time: f64| {
+        if time < delay {
+            0.0
+        } else if attack > 0.0 && time < delay + attack {
+            ((time - delay) / attack).clamp(0.0, 1.0)
+        } else if time < delay + attack + hold {
+            1.0
+        } else if decay > 0.0 && time < delay + attack + hold + decay {
+            1.0 - (1.0 - sustain)
+                * ((time - delay - attack - hold) / decay).clamp(0.0, 1.0)
+        } else {
+            sustain
+        }
+    };
+    let gate_time = gate_frames as f64 / f64::from(sample_rate);
+    if frame < gate_frames {
+        level_at(t)
+    } else if release > 0.0 {
+        level_at(gate_time) * (1.0 - (t - gate_time) / release).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 #[allow(unsafe_code)] // ABI symbol export; the function body remains safe Rust.
@@ -308,4 +418,38 @@ fn write_i32(ptr: u32, value: i32) -> bool {
         MEMORY.0[(ptr - memory_base()) as usize + index].store(byte, Ordering::Relaxed);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{envelope_gain, next_sample_index, playback_position};
+
+    #[test]
+    fn continuous_loop_wraps_without_block_state() {
+        let one = 1_u64 << 32;
+        assert_eq!(playback_position(4, 20, one, 1, [2, 5]), Some(4_u128 << 32));
+        assert_eq!(playback_position(5, 20, one, 1, [2, 5]), Some(2_u128 << 32));
+        assert_eq!(playback_position(8, 20, one, 1, [2, 5]), Some(2_u128 << 32));
+        assert_eq!(next_sample_index(4, 4, 20, 1, [2, 5], 12), 2);
+    }
+
+    #[test]
+    fn loop_until_release_exits_on_gate_boundary() {
+        let one = 1_u64 << 32;
+        assert_eq!(playback_position(4, 5, one, 3, [2, 5]), Some(4_u128 << 32));
+        assert_eq!(playback_position(5, 5, one, 3, [2, 5]), Some(2_u128 << 32));
+        assert_eq!(playback_position(6, 5, one, 3, [2, 5]), Some(3_u128 << 32));
+        assert_eq!(playback_position(8, 5, one, 3, [2, 5]), Some(5_u128 << 32));
+        assert_eq!(next_sample_index(4, 5, 5, 3, [2, 5], 12), 5);
+    }
+
+    #[test]
+    fn volume_envelope_applies_linear_stages_and_gate_release() {
+        let settings = [0.0, 2.0, 0.0, 2.0, 200.0, 2.0];
+        assert_eq!(envelope_gain(0, 4, 1, settings), 0.0);
+        assert_eq!(envelope_gain(2, 4, 1, settings), 1.0);
+        assert!((envelope_gain(4, 4, 1, settings) - 0.1).abs() < 1e-12);
+        assert!((envelope_gain(5, 4, 1, settings) - 0.05).abs() < 1e-12);
+        assert_eq!(envelope_gain(6, 4, 1, settings), 0.0);
+    }
 }

@@ -26,10 +26,14 @@ enum Command {
         selection_index: Option<usize>,
         #[arg(long)]
         zone_index: Option<usize>,
+        #[arg(long, conflicts_with = "zone_index")]
+        all_zones: bool,
         #[arg(long)]
         approximate: bool,
         #[arg(long, requires = "approximate")]
         ignore_loop: bool,
+        #[arg(long)]
+        downmix_stereo: bool,
         #[arg(long, conflicts_with = "output")]
         plan: bool,
         #[arg(long)]
@@ -92,16 +96,20 @@ fn run() -> Result<(), String> {
             output,
             selection_index,
             zone_index,
+            all_zones,
             approximate,
             ignore_loop,
+            downmix_stereo,
             plan,
             json,
         } => {
             let options = compile::CompileOptions {
                 selection_index,
                 zone_index,
+                all_zones,
                 approximate,
                 ignore_loop,
+                downmix_stereo,
             };
             if plan {
                 let report = compile::plan(&input, &options)?;

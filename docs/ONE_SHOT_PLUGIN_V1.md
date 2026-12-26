@@ -1,5 +1,11 @@
 # SF2 One-shot Plugin Conversion v1
 
+This document records the original SF2 conversion contract. The current
+single-Zone compiler can additionally apply supported loop and Volume Envelope
+behavior under the identity-separated `sf4-zone-engine-1`; see
+[`PLAYBACK_ENGINE_SF4_V1.md`](PLAYBACK_ENGINE_SF4_V1.md). The original Engine
+identity remains distinct.
+
 SF2 compiles one selected IR v1 sound and one selected Zone into a self-contained
 mono Functone ABI v1 Source Bundle. This is sample playback, not a general SF2
 renderer.

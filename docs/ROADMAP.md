@@ -7,7 +7,7 @@ Independent SoundFont compiler work. Milestones not listed as Complete remain pl
 | SF1 | SoundFont Analysis and Instrument Extraction | Complete |
 | SF2 | One-shot WASM Plugin Generation | Complete |
 | SF3 | Nix Builder and Reproducible Builds | Complete |
-| SF4 | Melodic Instruments, Loop and Velocity Layers | Planned |
+| SF4 | Melodic Instruments, Loop and Velocity Layers | In progress |
 | SF5 | Declarative Management and GM Integration | Planned |
 
 ## SF2 handoff
@@ -15,8 +15,8 @@ Independent SoundFont compiler work. Milestones not listed as Complete remain pl
 SF1 produces a deterministic IR and extracted PCM files. SF2 converts one selected
 IR sound/Zone into a one-shot Plugin Source bundle matching Functone Plugin ABI v1.
 The compiler deliberately does not implement a general SF2 runtime or claim complete
-SF2 playback compatibility. SF3 will address Nix Builder integration and
-cross-environment reproducible builds.
+SF2 playback compatibility. SF3 added Nix Builder integration and
+build-time Registry generation without IFD.
 
 ## SF3 result
 
@@ -29,4 +29,6 @@ emits the existing PM5 Registry v1 shape without IFD. Functone's existing
 
 Sample-bearing Plugin modules and original SF2 waveform data must not be
 redistributed unless the source license explicitly permits it. Reproducible
-builds do not grant redistribution rights. SF4 and SF5 remain Planned.
+builds do not grant redistribution rights. SF4 has a partial single-Zone
+loop/envelope implementation, but multi-Zone selection, Layer mixing, and
+linked-Stereo downmix are not complete. SF5 remains Planned.
