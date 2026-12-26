@@ -57,6 +57,14 @@
       registryBuilderFor = system: args:
         let pkgs = pkgsFor.${system};
         in import ./nix/mk-plugin-registry.nix (args // { inherit pkgs; });
+      gmSetBuilderFor = system: args:
+        let pkgs = pkgsFor.${system};
+        in import ./nix/mk-soundfont-gm-set.nix (args // {
+          inherit pkgs;
+          sf2Compiler = packageFor system;
+          mkSoundFontPlugin = pluginBuilderFor system;
+          mkPluginRegistry = registryBuilderFor system;
+        });
       syntheticSoundFontFor = system: variant: multizone: stereo:
         let pkgs = pkgsFor.${system};
         in pkgs.runCommand "sf3-synthetic-drum.sf2" { nativeBuildInputs = [ pkgs.python3 ]; } ''
@@ -134,8 +142,38 @@
             bundles = [ stereoDownmix ];
             name = "sf4-stereo-registry.json";
           };
+          gmSoundFont = syntheticSoundFontFor system false true true;
+          gmSet = gmSetBuilderFor system {
+            soundfont = gmSoundFont;
+            programs = [ 26 0 26 ];
+            drums = [ 52 51 52 ];
+            approximate = true;
+            allZones = true;
+            downmixStereo = true;
+            name = "sf5-synthetic-gm-set";
+          };
+          gmSetAlt = gmSetBuilderFor system {
+            soundfont = gmSoundFont;
+            programs = [ 0 26 ];
+            drums = [ 51 52 ];
+            approximate = true;
+            allZones = true;
+            downmixStereo = true;
+            name = "sf5-synthetic-gm-set-different-store-names";
+          };
+          gmSetCompareCommands = pkgs.lib.concatMapStringsSep "\n" (pair: ''
+            for file in plugin.json module.wasm provenance.json; do
+              cmp --silent "${pair.fst}/bundle/$file" "${pair.snd}/bundle/$file"
+            done
+          '') (pkgs.lib.zipLists gmSet.plugins gmSetAlt.plugins);
+          unsupportedSelection = pkgs.runCommand "sf5-unsupported-selection-fails" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            if ${packageFor system}/bin/functone-sf2 extract ${gmSoundFont} --programs 27 --output "$TMPDIR/unsupported-ir" > "$TMPDIR/out.log" 2>&1; then
+              echo 'Unsupported Program was accepted' >&2; exit 1
+            fi
+            touch "$out"
+          '';
         in {
-          inherit first second changedNote changedPcm changedSetting changedDownmixSetting multiZone registry multiZoneRegistry stereoDownmix stereoRegistry;
+          inherit first second changedNote changedPcm changedSetting changedDownmixSetting multiZone registry multiZoneRegistry stereoDownmix stereoRegistry gmSet gmSetAlt gmSetCompareCommands unsupportedSelection;
           reproducibility = pkgs.runCommand "sf3-plugin-reproducibility" { nativeBuildInputs = [ pkgs.coreutils pkgs.python3 ]; } ''
             for file in plugin.json module.wasm provenance.json; do
               cmp --silent "${first}/bundle/$file" "${second}/bundle/$file"
@@ -147,7 +185,7 @@
               ${registry} "${first}/bundle"
             python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["all_zones"] is True and d["zone_count"] == 3 and d["embedded_unique_samples"] == 1 and d["max_simultaneous_layers"] == 2 and d["embedded_pcm_bytes"] == 32' \
               "${multiZone}/selection-plan.json"
-            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["all_zones"] is True and d["zone_count"] == 2 and d["stereo_pair_count"] == 1 and d["mono_sample_count"] == 1 and d["unique_pcm_sample_count"] == 3 and d["logical_layer_count"] == 2 and d["max_simultaneous_layers"] == 2 and d["embedded_unique_samples"] == 2 and d["embedded_pcm_bytes"] == 96 and d["downmix_method"] == "q4_28_left_plus_right_divided_by_two_ties_even"' \
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["all_zones"] is True and d["zone_count"] == 2 and d["available_zone_count"] == 3 and d["stereo_pair_count"] == 1 and d["mono_sample_count"] == 1 and d["unique_pcm_sample_count"] == 3 and d["logical_layer_count"] == 2 and d["max_simultaneous_layers"] == 2 and d["embedded_unique_samples"] == 2 and d["embedded_pcm_bytes"] == 96 and d["downmix_method"] == "q4_28_left_plus_right_divided_by_two_ties_even"' \
               "${stereoDownmix}/selection-plan.json"
             python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["registry_version"] == 1 and d["plugins"][0]["bundle"] == sys.argv[2]' \
               "${stereoRegistry}" "${stereoDownmix}/bundle"
@@ -162,6 +200,7 @@
       lib = forSystems (system: {
         mkSoundFontPlugin = pluginBuilderFor system;
         mkPluginRegistry = registryBuilderFor system;
+        mkSoundFontGMSet = gmSetBuilderFor system;
       });
       packages = forSystems (system: {
         default = packageFor system;
@@ -189,6 +228,19 @@
           multizone-registry-builder = test.multiZoneRegistry;
           stereo-downmix-plugin-builder = test.stereoDownmix;
           stereo-downmix-registry-builder = test.stereoRegistry;
+          gm-set-builder = pkgs.runCommand "sf5-gm-plugin-builds" { buildInputs = test.gmSet.plugins; } '' touch "$out" '';
+          gm-set-registry = test.gmSet.registry;
+          gm-set-catalog = pkgs.runCommand "sf5-catalog-validation" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            ${packageFor system}/bin/functone-sf2 catalog verify ${test.gmSet.catalog} --json > /dev/null
+            cp ${test.gmSet.catalog} "$out"
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); e=d["entries"]; assert d["catalog_schema_version"] == 1 and len(e) == 4 and [x["kind"] for x in e] == ["melodic_program", "melodic_program", "percussion_note", "percussion_note"] and [x["program_number"] for x in e[:2]] == [0,26] and [x["percussion_note"] for x in e[2:]] == [51,52] and all(x["zone_count"] >= 2 and x["maximum_simultaneous_layers"] == 2 and x["stereo_downmixed"] for x in e) and any("continuous_loop" in x["loop_modes"] for x in e)' "$out"
+          '';
+          gm-set-reproducibility = pkgs.runCommand "sf5-gm-set-reproducibility" { nativeBuildInputs = [ pkgs.coreutils ]; } ''
+            cmp --silent ${test.gmSet.portableCatalog} ${test.gmSetAlt.portableCatalog}
+            ${test.gmSetCompareCommands}
+            touch "$out"
+          '';
+          gm-set-unsupported-selection = test.unsupportedSelection;
           registry-builder-tests = pkgs.runCommand "sf3-registry-builder-tests" {
             nativeBuildInputs = [ pkgs.python3 ];
           } ''

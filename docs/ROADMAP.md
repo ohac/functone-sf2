@@ -8,7 +8,7 @@ Independent SoundFont compiler work. Milestones not listed as Complete remain pl
 | SF2 | One-shot WASM Plugin Generation | Complete |
 | SF3 | Nix Builder and Reproducible Builds | Complete |
 | SF4 | Melodic Instruments, Loop and Velocity Layers | Complete |
-| SF5 | Declarative Management and GM Integration | Planned |
+| SF5 | Declarative Management and GM Integration | Complete |
 
 ## SF2 handoff
 
@@ -16,7 +16,9 @@ SF1 produces a deterministic IR and extracted PCM files. SF2 converts one select
 IR sound/Zone into a one-shot Plugin Source bundle matching Functone Plugin ABI v1.
 The compiler deliberately does not implement a general SF2 runtime or claim complete
 SF2 playback compatibility. SF3 added Nix Builder integration and
-build-time Registry generation without IFD.
+build-time Registry generation without IFD. SF5 adds deterministic GM Catalog
+v1, independent per-selection Nix bundles, PM5 Registry composition, JSON
+discovery filters, and a non-overwriting Project v1 Source template helper.
 
 ## SF3 result
 
@@ -34,4 +36,5 @@ shared PCM storage, deterministic Layer mixing, per-Zone loop/envelope/tuning,
 strict linked-Stereo Pair validation, explicit Q4.28 mono downmix, and the
 `allZones` / `downmixStereo` Nix Builder options. Its bounded playback
 limitations are recorded in [`SF4_COMPLETION.md`](SF4_COMPLETION.md); it is
-not a claim of full SF2 compatibility. SF5 remains Planned.
+not a claim of full SF2 compatibility. SF5 integration evidence and limits are
+recorded in [`SF5_COMPLETION.md`](SF5_COMPLETION.md).

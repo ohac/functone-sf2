@@ -1,3 +1,5 @@
+mod authoring;
+mod catalog;
 mod compile;
 mod ir;
 mod sf2;
@@ -18,6 +20,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    Catalog {
+        #[command(subcommand)]
+        command: CatalogCommand,
+    },
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
     Compile {
         input: PathBuf,
         #[arg(long, value_name = "DIR")]
@@ -76,6 +86,59 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum CatalogCommand {
+    List {
+        input: PathBuf,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        bank: Option<u16>,
+        #[arg(long)]
+        plugin_id: Option<String>,
+        #[arg(long)]
+        unsupported: Option<String>,
+        #[arg(long)]
+        key: Option<u8>,
+        #[arg(long)]
+        velocity: Option<u8>,
+    },
+    Info {
+        input: PathBuf,
+        #[arg(long, conflicts_with = "drum")]
+        program: Option<u8>,
+        #[arg(long)]
+        drum: Option<u8>,
+        #[arg(long)]
+        bank: Option<u16>,
+        #[arg(long)]
+        json: bool,
+    },
+    Verify {
+        input: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectCommand {
+    Template {
+        #[arg(long)]
+        catalog: PathBuf,
+        #[arg(long, conflicts_with = "drum")]
+        program: Option<u8>,
+        #[arg(long)]
+        drum: Option<u8>,
+        #[arg(long)]
+        bank: Option<u16>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+}
+
 fn parse_numbers(text: &str) -> Result<Vec<u8>, String> {
     if text.is_empty() {
         return Err("selection must not be empty".into());
@@ -91,6 +154,148 @@ fn parse_numbers(text: &str) -> Result<Vec<u8>, String> {
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Catalog { command } => match command {
+            CatalogCommand::List {
+                input,
+                json,
+                name,
+                bank,
+                plugin_id,
+                unsupported,
+                key,
+                velocity,
+            } => {
+                let catalog = catalog::load(&input)?;
+                let entries = catalog
+                    .entries
+                    .iter()
+                    .filter(|entry| bank.is_none_or(|b| entry.gm_bank == b))
+                    .filter(|entry| {
+                        name.as_ref().is_none_or(|needle| {
+                            let needle = needle.to_lowercase();
+                            entry.display_name.to_lowercase().contains(&needle)
+                                || entry.soundfont_preset_name.to_lowercase().contains(&needle)
+                        })
+                    })
+                    .filter(|entry| {
+                        plugin_id.as_ref().is_none_or(|needle| {
+                            entry
+                                .plugin_id
+                                .to_lowercase()
+                                .contains(&needle.to_lowercase())
+                        })
+                    })
+                    .filter(|entry| {
+                        unsupported.as_ref().is_none_or(|needle| {
+                            entry.unsupported_features.iter().any(|feature| {
+                                feature.to_lowercase().contains(&needle.to_lowercase())
+                            })
+                        })
+                    })
+                    .filter(|entry| {
+                        key.is_none_or(|note| {
+                            entry
+                                .key_ranges
+                                .iter()
+                                .any(|range| range[0] <= note && note <= range[1])
+                        })
+                    })
+                    .filter(|entry| {
+                        velocity.is_none_or(|value| {
+                            entry
+                                .velocity_ranges
+                                .iter()
+                                .any(|range| range[0] <= value && value <= range[1])
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    for entry in entries {
+                        println!(
+                            "{} bank={} {} {} v{}",
+                            entry.kind,
+                            entry.gm_bank,
+                            entry
+                                .program_number
+                                .map(|n| format!("program={n}"))
+                                .or_else(|| entry.percussion_note.map(|n| format!("drum={n}")))
+                                .unwrap_or_default(),
+                            entry.display_name,
+                            entry.plugin_version
+                        );
+                    }
+                }
+            }
+            CatalogCommand::Info {
+                input,
+                program,
+                drum,
+                bank,
+                json,
+            } => {
+                if program.is_none() && drum.is_none() {
+                    return Err("catalog info requires --program or --drum".into());
+                }
+                let cat = catalog::load(&input)?;
+                let entry = catalog::find_entry(&cat, program, drum, bank, None)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(entry).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "{}: {} ({} v{})",
+                        entry.kind, entry.display_name, entry.plugin_id, entry.plugin_version
+                    );
+                }
+            }
+            CatalogCommand::Verify { input, json } => {
+                let cat = catalog::load(&input)?;
+                catalog::verify(&cat)?;
+                if json {
+                    println!(
+                        "{{\"valid\":true,\"kind\":{:?},\"entries\":{}}}",
+                        cat.catalog_kind,
+                        cat.entries.len()
+                    );
+                } else {
+                    println!(
+                        "Valid {} Catalog: {} entries",
+                        cat.catalog_kind,
+                        cat.entries.len()
+                    );
+                }
+            }
+        },
+        Command::Project { command } => {
+            match command {
+                ProjectCommand::Template {
+                    catalog: path,
+                    program,
+                    drum,
+                    bank,
+                    output,
+                } => {
+                    if program.is_none() && drum.is_none() {
+                        return Err("project template requires --program or --drum".into());
+                    }
+                    let cat = catalog::load(&path)?;
+                    let entry = catalog::find_entry(&cat, program, drum, bank, None)?;
+                    if cat.catalog_kind != "deployment" {
+                        return Err("project template requires a deployment Catalog with verified Bundle paths".into());
+                    }
+                    catalog::verify(&cat)?;
+                    authoring::write_template(entry, &output)?;
+                    println!("Wrote {} with Plugin {} v{}; authorize its Bundle explicitly or via PM5 Registry", output.display(), entry.plugin_id, entry.plugin_version);
+                }
+            }
+        }
         Command::Compile {
             input,
             output,
@@ -295,7 +500,11 @@ fn run() -> Result<(), String> {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("functone-sf2: {error}");
+        if std::env::args().any(|arg| arg == "--json") {
+            eprintln!("{}", serde_json::json!({"valid":false,"error":error}));
+        } else {
+            eprintln!("functone-sf2: {error}");
+        }
         std::process::exit(2);
     }
 }

@@ -94,3 +94,36 @@ It also builds differently named Plugin Derivations, compares their Plugin
 Manifest, Module, and Provenance bytes, and builds a PM5 Registry. This tests
 the build pipeline without a licensed external SoundFont; it is not an
 acoustic-quality test.
+
+## GM sets and Catalog v1
+
+Use `mkSoundFontGMSet` to request several independent bundles from one input:
+
+```nix
+gmSet = sf2.lib.${system}.mkSoundFontGMSet {
+  inherit pkgs;
+  soundfont = ./licensed-soundfont.sf2;
+  programs = [ 0 4 26 32 48 ]; # MIDI/GM zero-based
+  drums = [ 36 38 42 46 51 ]; # MIDI percussion notes
+  approximate = true;
+  allZones = true;
+  downmixStereo = true;
+};
+```
+
+The returned `plugins`/`bundles` list contains one ordinary
+`mkSoundFontPlugin` derivation per normalized selection. `registry` is a PM5
+Registry v1 derivation. `catalog` is the deployment Catalog JSON, with Store
+Bundle references; `portableCatalog` has content-hash references and is
+location independent but cannot check external Bundle bytes. `report` records
+the successful requested set and an empty `skipped` list. Unsupported or
+missing selections fail closed; there is no partial-build or silent fallback.
+Both lists default empty and an empty total selection is rejected. The helper
+limits sets to 256 entries. Range order and duplicate requests are normalized
+before Plugin derivations are made.
+
+Catalog creation is a derivation that reads the completed Bundle Manifest,
+Module, Provenance and selection plan during its build. It does not read a
+generated Bundle from Nix evaluation, so this path does not use IFD. Deployment
+Catalog verification checks all exact bytes. See
+[`GM_CATALOG_V1.md`](GM_CATALOG_V1.md) for schema and CLI details.

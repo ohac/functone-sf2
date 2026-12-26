@@ -46,26 +46,38 @@ def make_sf2(variant: bool = False, multizone: bool = False, stereo: bool = Fals
     sdta = chunk(b"smpl", smpl)
 
     phdr = b"".join([
-        record("20sHHHIII", name("Synthetic Ride"), 0, 128, 0, 0, 0, 0),
-        record("20sHHHIII", name("EOP"), 0, 0, 1, 0, 0, 0),
+        record("20sHHHIII", name("Synthetic Piano"), 0, 0, 0, 0, 0, 0),
+        record("20sHHHIII", name("Synthetic Ride"), 0, 128, 1, 0, 0, 0),
+        record("20sHHHIII", name("Synthetic Clean Guitar"), 26, 0, 2, 0, 0, 0),
+        record("20sHHHIII", name("EOP"), 0, 0, 3, 0, 0, 0),
     ])
-    pbag = record("HH", 0, 0) + record("HH", 1, 0)
+    pbag = b"".join(record("HH", index, 0) for index in range(4))
     pmod = bytes(10)
-    pgen = record("HH", 41, 0)
-    zone_count = 3 if multizone else 2 if stereo else 1
+    pgen = b"".join(record("HH", 41, 0) for _ in range(3))
+    zone_count = 4 if multizone and stereo else 3 if multizone else 2 if stereo else 1
     inst = record("20sH", name("Synthetic Ride Instrument"), 0) + record("20sH", name("EOI"), zone_count)
     key_range = 51 | (52 << 8)
     if stereo:
         zones = [(51, 52, 1, 127, 0), (51, 52, 1, 127, 1)]
         if multizone:
-            zones.append((51, 52, 1, 127, 2))
-        ibag = b"".join(record("HH", index * 3, 0) for index in range(len(zones) + 1))
-        igen = b"".join(
-            record("HH", 43, key_lo | (key_hi << 8))
-            + record("HH", 44, velocity_lo | (velocity_hi << 8))
-            + record("HH", 53, sample_index)
-            for key_lo, key_hi, velocity_lo, velocity_hi, sample_index in zones
-        )
+            zones.extend([(51, 51, 1, 63, 2), (52, 52, 64, 127, 2)])
+        zone_generators = []
+        for zone_index, (key_lo, key_hi, velocity_lo, velocity_hi, sample_index) in enumerate(zones):
+            records = [
+                record("HH", 43, key_lo | (key_hi << 8)),
+                record("HH", 44, velocity_lo | (velocity_hi << 8)),
+            ]
+            if multizone and zone_index == 3:
+                records.append(record("HH", 0, 2))
+                records.append(record("HH", 54, 1))
+                records.append(record("HH", 34, -1200 & 0xFFFF))
+            records.append(record("HH", 53, sample_index))
+            zone_generators.append(b"".join(records))
+        starts = [0]
+        for records in zone_generators:
+            starts.append(starts[-1] + len(records) // 4)
+        ibag = b"".join(record("HH", start, 0) for start in starts)
+        igen = b"".join(zone_generators)
     elif multizone:
         zones = [
             (51, 52, 1, 63),
@@ -91,9 +103,7 @@ def make_sf2(variant: bool = False, multizone: bool = False, stereo: bool = Fals
             record("20sIIIIIBbHH", name("Synthetic Ride Right"), 16, 32, 16, 32, 48000, 51, 0, 0, 2),
         ]
         if multizone:
-            stereo_headers.append(
-                record("20sIIIIIBbHH", name("Synthetic Ride Mono Layer"), 32, 48, 32, 48, 48000, 51, 0, 0, 1)
-            )
+            stereo_headers.append(record("20sIIIIIBbHH", name("Synthetic Ride Mono Layer"), 32, 48, 36, 44, 48000, 51, 0, 0, 1))
         stereo_headers.append(
             record("20sIIIIIBbHH", name("EOS"), len(pcm), len(pcm), len(pcm), len(pcm), 48000, 0, 0, 0, 1)
         )

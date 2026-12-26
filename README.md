@@ -82,3 +82,34 @@ registry = sf2.lib.${system}.mkPluginRegistry {
 SoundFont Sample licensing applies to extracted PCM and generated WASM. Nix
 Store paths are not encrypted, can be readable to other local users, and do not
 create a GC root on their own. The helpers do not upload Sample-bearing output.
+
+### GM Catalog and AI authoring (SF5)
+
+`lib.<system>.mkSoundFontGMSet` builds one Bundle per selected 0-based GM
+Program or percussion Note, then emits a PM5 Registry v1 and deployment and
+portable Catalog v1. A missing or unsupported selection fails the build; no
+selection falls back to Functone's built-in GM engine.
+
+```sh
+functone-sf2 catalog list deployment-catalog.json --json
+functone-sf2 catalog info deployment-catalog.json --program 26 --json
+functone-sf2 project template --catalog deployment-catalog.json --program 26 --output guitar.json
+functone project validate guitar.json
+```
+
+The template records the exact Plugin ID, Version and Module SHA-256 without
+embedding a path or granting execution permission. The Host still needs a PM5
+Registry or explicit `--plugin-bundle ID=PATH`. Read the
+[Catalog v1 specification](docs/GM_CATALOG_V1.md) and
+[AI authoring guide](docs/AI_GM_AUTHORING_GUIDE.md) for lookup and constraints.
+
+## GM Catalog and authoring (SF5)
+
+`mkSoundFontGMSet` builds separate external Source Bundles for selected GM
+Programs and percussion Notes, together with a PM5 Registry v1 and deployment
+and portable GM Catalog v1 files. Use `functone-sf2 catalog list|info|verify`
+for JSON discovery and `functone-sf2 project template` for a non-overwriting
+Project v1 starter. The generated Plugin must still be explicitly authorized
+by the Host. See [GM Catalog v1](docs/GM_CATALOG_V1.md), the
+[AI authoring guide](docs/AI_GM_AUTHORING_GUIDE.md), and the
+[SF5 completion record](docs/SF5_COMPLETION.md).

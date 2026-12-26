@@ -80,6 +80,7 @@ pub struct CompilePlan {
 pub struct ZoneRangePlan {
     pub zone_index: usize,
     pub sample_index: usize,
+    pub sample_rate: u32,
     pub key_range: [u8; 2],
     pub velocity_range: [u8; 2],
     pub loop_mode: String,
@@ -1443,6 +1444,7 @@ fn make_plan(
             .map(|(zone_index, zone)| ZoneRangePlan {
                 zone_index,
                 sample_index: zone.sample_index,
+                sample_rate: zone.sample_rate,
                 key_range: zone.key_range,
                 velocity_range: zone.velocity_range,
                 loop_mode: match zone.sample_mode {
