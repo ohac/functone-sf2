@@ -67,6 +67,18 @@ pub struct SkippedSelection {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayableZone {
+    pub zone_index: usize,
+    pub key_range: [u8; 2],
+    pub velocity_range: [u8; 2],
+    pub effective_frames: u64,
+    pub sample_rate: u32,
+    pub loop_mode: String,
+    pub envelope_enabled: bool,
+    pub envelope: [f64; 6],
+}
+
 #[derive(Debug, Deserialize)]
 struct BundleManifest {
     manifest_version: u32,
@@ -191,6 +203,12 @@ pub fn validate(catalog: &Catalog) -> Result<(), String> {
                 if entry.program_number_1_based != Some(program + 1) {
                     return Err("melodic Catalog 1-based display Program is inconsistent".into());
                 }
+                if entry.gm_bank != 0 || entry.soundfont_program != program {
+                    return Err(
+                        "melodic GM Bank/Program must map to SoundFont Bank/Program metadata"
+                            .into(),
+                    );
+                }
                 format!("p:{}:{program}", entry.gm_bank)
             }
             "percussion_note" => {
@@ -202,6 +220,9 @@ pub fn validate(catalog: &Catalog) -> Result<(), String> {
                 }
                 if entry.program_number_1_based.is_some() {
                     return Err("percussion Catalog entry must not include a melodic Program display number".into());
+                }
+                if entry.gm_bank != 128 {
+                    return Err("GM percussion Catalog entries must use Bank 128".into());
                 }
                 format!("d:{}:{note}", entry.gm_bank)
             }
@@ -219,8 +240,10 @@ pub fn validate(catalog: &Catalog) -> Result<(), String> {
             || entry.soundfont_preset_name.is_empty()
             || entry.soundfont_program > 127
             || entry.zone_count == 0
+            || entry.zone_count > 32
             || entry.maximum_simultaneous_layers == 0
             || entry.maximum_simultaneous_layers > 8
+            || entry.maximum_simultaneous_layers > entry.zone_count
             || entry.module_bytes == 0
             || entry.module_bytes > 32 * 1024 * 1024
             || entry.maximum_sample_frames_at_48khz == 0
@@ -257,7 +280,11 @@ pub fn validate(catalog: &Catalog) -> Result<(), String> {
         }
         validate_ranges(&entry.key_ranges, "Key")?;
         validate_ranges(&entry.velocity_ranges, "Velocity")?;
-        if entry.key_ranges.is_empty() || entry.velocity_ranges.is_empty() {
+        if entry.key_ranges.is_empty()
+            || entry.velocity_ranges.is_empty()
+            || entry.key_ranges.len() > 32
+            || entry.velocity_ranges.len() > 32
+        {
             return Err("Catalog entry must declare Key and Velocity ranges".into());
         }
         validate_reference(catalog.catalog_kind.as_str(), &entry.bundle_ref, "Bundle")?;
@@ -375,12 +402,211 @@ pub fn verify(catalog: &Catalog) -> Result<(), String> {
     }
     for entry in &catalog.entries {
         let bundle = PathBuf::from(entry.bundle_ref.strip_prefix("nix-store:").unwrap());
-        verify_bundle(&bundle, entry)?;
+        verify_bundle(&bundle, entry, &catalog.source_soundfont_sha256)?;
     }
     Ok(())
 }
 
-fn verify_bundle(bundle: &Path, entry: &CatalogEntry) -> Result<(), String> {
+pub fn playable_zones(
+    catalog: &Catalog,
+    entry: &CatalogEntry,
+) -> Result<Vec<PlayableZone>, String> {
+    if catalog.catalog_kind != "deployment" {
+        return Err(
+            "Project template needs a Deployment Catalog with a verifiable Bundle plan".into(),
+        );
+    }
+    let bundle = PathBuf::from(
+        entry
+            .bundle_ref
+            .strip_prefix("nix-store:")
+            .ok_or("Deployment Catalog Bundle reference must use nix-store:")?,
+    );
+    verify_bundle(&bundle, entry, &catalog.source_soundfont_sha256)?;
+    let plan_path = bundle
+        .parent()
+        .ok_or("Catalog Bundle path has no parent Build output")?
+        .join("selection-plan.json");
+    let metadata = fs::symlink_metadata(&plan_path)
+        .map_err(|error| format!("cannot inspect selection Plan: {error}"))?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_CATALOG_BYTES
+    {
+        return Err("selection-plan.json must be a regular file no larger than 1 MiB".into());
+    }
+    let bytes =
+        fs::read(&plan_path).map_err(|error| format!("cannot read selection Plan: {error}"))?;
+    let plan = parse_unique_json(&bytes, "selection Plan")?;
+    let provenance_bytes = fs::read(bundle.join("provenance.json"))
+        .map_err(|error| format!("cannot read Plugin Provenance: {error}"))?;
+    let provenance = parse_unique_json(&provenance_bytes, "Plugin Provenance")?;
+    if plan.get("plugin_id").and_then(serde_json::Value::as_str) != Some(entry.plugin_id.as_str())
+        || plan
+            .get("plugin_build_identity_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(entry.build_identity_sha256.as_str())
+        || plan
+            .get("selection_identity_sha256")
+            .and_then(serde_json::Value::as_str)
+            != provenance
+                .get("selection_identity_sha256")
+                .and_then(serde_json::Value::as_str)
+    {
+        return Err("Catalog entry and selection Plan Build Identity mismatch".into());
+    }
+    let zones = match plan
+        .get("zone_ranges")
+        .and_then(serde_json::Value::as_array)
+    {
+        Some(zones) => zones,
+        None if entry.zone_count == 1
+            && entry.key_ranges.len() == 1
+            && entry.velocity_ranges.len() == 1 =>
+        {
+            return Ok(vec![PlayableZone {
+                zone_index: 0,
+                key_range: entry.key_ranges[0],
+                velocity_range: entry.velocity_ranges[0],
+                effective_frames: entry.maximum_sample_frames_at_48khz,
+                sample_rate: 48_000,
+                loop_mode: entry
+                    .loop_modes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "no_loop".into()),
+                envelope_enabled: entry.envelope_supported,
+                envelope: [0.0; 6],
+            }]);
+        }
+        None => return Err("multi-Zone Catalog entry has no correlated Key/Velocity Plan".into()),
+    };
+    if zones.is_empty() || zones.len() > 32 || zones.len() != entry.zone_count {
+        return Err("selection Plan Zone count does not match the Catalog entry".into());
+    }
+    let mut result = Vec::with_capacity(zones.len());
+    for zone in zones {
+        let zone_index = zone
+            .get("zone_index")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("selection Plan Zone index is invalid")? as usize;
+        let key_range = json_range(zone.get("key_range"), "Key")?;
+        let velocity_range = json_range(zone.get("velocity_range"), "Velocity")?;
+        let effective_frames = zone
+            .get("effective_frames")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|value| *value > 0)
+            .ok_or("selection Plan effective Sample length is invalid")?;
+        let sample_rate = zone
+            .get("sample_rate")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or("selection Plan Sample Rate is invalid")?;
+        let loop_mode = zone
+            .get("loop_mode")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("selection Plan Loop Mode is invalid")?
+            .to_owned();
+        if !matches!(
+            loop_mode.as_str(),
+            "no_loop" | "continuous_loop" | "loop_until_release"
+        ) {
+            return Err("selection Plan contains an unknown Loop Mode".into());
+        }
+        let envelope_enabled = zone
+            .get("envelope_enabled")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or("selection Plan Envelope flag is invalid")?;
+        let envelope =
+            if let Some(values) = zone.get("envelope").and_then(serde_json::Value::as_array) {
+                if values.len() != 6 {
+                    return Err("selection Plan Envelope must have six values".into());
+                }
+                let mut parsed = [0.0; 6];
+                for (index, value) in values.iter().enumerate() {
+                    parsed[index] = value
+                        .as_f64()
+                        .filter(|number| number.is_finite())
+                        .ok_or("selection Plan Envelope contains a non-finite value")?;
+                }
+                if parsed[..5].iter().any(|number| *number < 0.0) || parsed[5] < 0.0 {
+                    return Err("selection Plan Envelope contains a negative duration".into());
+                }
+                parsed
+            } else {
+                [0.0; 6]
+            };
+        result.push(PlayableZone {
+            zone_index,
+            key_range,
+            velocity_range,
+            effective_frames,
+            sample_rate,
+            loop_mode,
+            envelope_enabled,
+            envelope,
+        });
+    }
+    result.sort_by_key(|zone| zone.zone_index);
+    if result
+        .iter()
+        .enumerate()
+        .any(|(expected, zone)| zone.zone_index != expected)
+    {
+        return Err("selection Plan Zone indices must be unique and contiguous".into());
+    }
+    let mut keys = result.iter().map(|zone| zone.key_range).collect::<Vec<_>>();
+    let mut velocities = result
+        .iter()
+        .map(|zone| zone.velocity_range)
+        .collect::<Vec<_>>();
+    keys.sort();
+    keys.dedup();
+    velocities.sort();
+    velocities.dedup();
+    if keys != entry.key_ranges || velocities != entry.velocity_ranges {
+        return Err(
+            "Catalog Key/Velocity ranges disagree with the correlated selection Plan".into(),
+        );
+    }
+    Ok(result)
+}
+
+fn json_range(value: Option<&serde_json::Value>, label: &str) -> Result<[u8; 2], String> {
+    let values = value
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| format!("selection Plan {label} range is invalid"))?;
+    if values.len() != 2 {
+        return Err(format!(
+            "selection Plan {label} range must have two endpoints"
+        ));
+    }
+    let low = values[0]
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .ok_or_else(|| format!("selection Plan {label} lower bound is invalid"))?;
+    let high = values[1]
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .ok_or_else(|| format!("selection Plan {label} upper bound is invalid"))?;
+    if low > high {
+        return Err(format!("selection Plan {label} range is reversed"));
+    }
+    Ok([low, high])
+}
+
+fn parse_unique_json(bytes: &[u8], label: &str) -> Result<serde_json::Value, String> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let _: NoDuplicateValue = serde::Deserialize::deserialize(&mut deserializer)
+        .map_err(|error| format!("invalid {label} JSON: {error}"))?;
+    deserializer
+        .end()
+        .map_err(|error| format!("invalid {label} JSON: {error}"))?;
+    serde_json::from_slice(bytes).map_err(|error| format!("invalid {label} JSON: {error}"))
+}
+
+fn verify_bundle(bundle: &Path, entry: &CatalogEntry, source_hash: &str) -> Result<(), String> {
     let metadata = fs::symlink_metadata(bundle)
         .map_err(|error| format!("cannot inspect Bundle {}: {error}", bundle.display()))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -391,7 +617,7 @@ fn verify_bundle(bundle: &Path, entry: &CatalogEntry) -> Result<(), String> {
     }
     let manifest_path = safe_bundle_file(bundle, "plugin.json")?;
     let module_path = safe_bundle_file(bundle, "module.wasm")?;
-    let manifest_bytes = fs::read(&manifest_path).map_err(|error| error.to_string())?;
+    let manifest_bytes = read_limited(&manifest_path, 1024 * 1024, "Plugin Manifest")?;
     if sha256(&manifest_bytes) != entry.manifest_sha256 {
         return Err(format!(
             "Plugin {} Manifest SHA-256 mismatch",
@@ -446,7 +672,7 @@ fn verify_bundle(bundle: &Path, entry: &CatalogEntry) -> Result<(), String> {
             entry.plugin_id
         ));
     }
-    let module_bytes = fs::read(&module_path).map_err(|error| error.to_string())?;
+    let module_bytes = read_limited(&module_path, 32 * 1024 * 1024, "Plugin Module")?;
     if sha256(&module_bytes) != entry.module_sha256 {
         return Err(format!(
             "Plugin {} Module SHA-256 mismatch",
@@ -458,12 +684,73 @@ fn verify_bundle(bundle: &Path, entry: &CatalogEntry) -> Result<(), String> {
         return Err("Catalog Provenance reference escapes its Bundle".into());
     }
     let provenance = safe_bundle_file(bundle, "provenance.json")?;
-    let bytes = fs::read(provenance).map_err(|error| error.to_string())?;
+    let bytes = read_limited(&provenance, 1024 * 1024, "Plugin Provenance")?;
     if sha256(&bytes) != entry.provenance_sha256 {
         return Err(format!(
             "Plugin {} Provenance SHA-256 mismatch",
             entry.plugin_id
         ));
+    }
+    let data = parse_unique_json(&bytes, "Plugin Provenance")?;
+    let provenance_kind = data
+        .get("selection_kind")
+        .and_then(serde_json::Value::as_str);
+    let expected_kind = if entry.kind == "melodic_program" {
+        "melodic_program"
+    } else {
+        "percussion_note"
+    };
+    if data
+        .get("source_sf2_sha256")
+        .and_then(serde_json::Value::as_str)
+        != Some(source_hash)
+        || data
+            .get("plugin_build_identity_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(entry.build_identity_sha256.as_str())
+        || data
+            .get("module_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(entry.module_sha256.as_str())
+        || data
+            .get("manifest_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(entry.manifest_sha256.as_str())
+        || data.get("plugin_id").and_then(serde_json::Value::as_str)
+            != Some(entry.plugin_id.as_str())
+        || data
+            .get("plugin_version")
+            .and_then(serde_json::Value::as_str)
+            != Some(entry.plugin_version.as_str())
+        || data
+            .get("selection_name")
+            .and_then(serde_json::Value::as_str)
+            != Some(entry.soundfont_preset_name.as_str())
+        || provenance_kind != Some(expected_kind)
+        || data
+            .get("selection_bank")
+            .and_then(serde_json::Value::as_u64)
+            != Some(u64::from(entry.soundfont_bank))
+        || data
+            .get("selection_program")
+            .and_then(serde_json::Value::as_u64)
+            != Some(u64::from(entry.soundfont_program))
+    {
+        return Err(format!(
+            "Plugin {} Provenance does not match Catalog source, selection, or identities",
+            entry.plugin_id
+        ));
+    }
+    if entry.kind == "melodic_program" && entry.program_number != Some(entry.soundfont_program) {
+        return Err("GM Program number and SoundFont Program number disagree".into());
+    }
+    if entry.kind == "percussion_note"
+        && data
+            .get("selected_percussion_note")
+            .and_then(serde_json::Value::as_u64)
+            != entry.percussion_note.map(u64::from)
+    {
+        return Err("GM Percussion Note and SoundFont Selection disagree".into());
     }
     Ok(())
 }
@@ -476,6 +763,17 @@ fn safe_bundle_file(bundle: &Path, name: &str) -> Result<PathBuf, String> {
         return Err(format!("Bundle file {name} must be a regular file"));
     }
     Ok(path)
+}
+
+fn read_limited(path: &Path, maximum: u64, label: &str) -> Result<Vec<u8>, String> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| format!("cannot inspect {label}: {error}"))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > maximum {
+        return Err(format!(
+            "{label} must be a regular file no larger than {maximum} bytes"
+        ));
+    }
+    fs::read(path).map_err(|error| format!("cannot read {label}: {error}"))
 }
 
 pub fn find_entry<'a>(

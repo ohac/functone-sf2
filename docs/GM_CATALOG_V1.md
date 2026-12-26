@@ -27,6 +27,10 @@ the real Bundle, Manifest, Module and Provenance bytes. Portable references
 are `content:sha256:<64 lowercase hex>`; they verify Catalog structure and
 identity declarations only because no external Bundle location is encoded.
 Portable verification is not a substitute for Host Bundle verification.
+`catalog verify --json` reports schema and internal consistency separately
+from Bundle hash and Manifest/Provenance verification. Portable Catalogs report
+the Bundle checks as unavailable/false. Host execution is never claimed by
+Catalog verification (`host_execution_verified` remains false).
 Catalog files are limited to 1 MiB and 256 entries.
 
 No timestamp, temporary path or build directory contributes to Catalog JSON.
@@ -57,3 +61,20 @@ assignment; ambiguous queries fail.
 Bundle. It writes a valid Project v1 Source template without overwriting an
 existing file. It does not grant execution permission; use PM5 or an explicit
 `--plugin-bundle ID=PATH` on the Host command.
+
+Catalog v1 keeps its existing flattened `key_ranges` and `velocity_ranges` for
+discovery compatibility. Those lists do not imply that every Cartesian pair is
+playable. Project authoring reads the Bundle's verified `selection-plan.json`
+sidecar, which stores each Zone's correlated Key/Velocity pair, Sample length,
+Loop Mode and Volume Envelope values. A missing or mismatched plan is rejected
+rather than guessed; a one-Zone plan may fall back to the Catalog's single
+correlated Key/Velocity pair if the plan JSON predates per-Zone ranges.
+
+Starter templates choose an actually playable Key/Velocity pair, maximizing
+the number of active Zones, then preferring MIDI key 60 and velocity 96, and
+finally using numeric order for deterministic ties. Percussion fixes the Key
+to the selected Note. One-shot Gate length uses the longest active effective
+Sample length at the Project sample rate. Looped material gets a bounded 0.5 s
+Gate and capped Host release; a Guest Volume Envelope combined with Host
+release multiplies both envelope gains. Templates are editable starting points,
+not full SF2 rendering compatibility guarantees.

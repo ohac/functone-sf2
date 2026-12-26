@@ -255,23 +255,67 @@ fn run() -> Result<(), String> {
                     );
                 }
             }
-            CatalogCommand::Verify { input, json } => {
-                let cat = catalog::load(&input)?;
-                catalog::verify(&cat)?;
-                if json {
+            CatalogCommand::Verify { input, json } => match catalog::load(&input) {
+                Ok(cat) => match catalog::verify(&cat) {
+                    Ok(()) => {
+                        let deployment = cat.catalog_kind == "deployment";
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "valid": true,
+                                    "kind": cat.catalog_kind,
+                                    "entries": cat.entries.len(),
+                                    "schema_validated": true,
+                                    "catalog_integrity_validated": true,
+                                    "bundle_hashes_verified": deployment,
+                                    "manifest_provenance_verified": deployment,
+                                    "host_execution_verified": false
+                                })
+                            );
+                        } else {
+                            println!(
+                                "Valid {} Catalog: {} entries; Bundle bytes {}; Host execution not tested",
+                                cat.catalog_kind,
+                                cat.entries.len(),
+                                if deployment { "verified" } else { "not available for portable references" }
+                            );
+                        }
+                    }
+                    Err(error) if json => {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "valid": false,
+                                "error": error,
+                                "schema_validated": true,
+                                "catalog_integrity_validated": true,
+                                "bundle_hashes_verified": false,
+                                "manifest_provenance_verified": false,
+                                "host_execution_verified": false
+                            })
+                        );
+                        return Err("Catalog verification failed".into());
+                    }
+                    Err(error) => return Err(error),
+                },
+                Err(error) if json => {
                     println!(
-                        "{{\"valid\":true,\"kind\":{:?},\"entries\":{}}}",
-                        cat.catalog_kind,
-                        cat.entries.len()
+                        "{}",
+                        serde_json::json!({
+                            "valid": false,
+                            "error": error,
+                            "schema_validated": false,
+                            "catalog_integrity_validated": false,
+                            "bundle_hashes_verified": false,
+                            "manifest_provenance_verified": false,
+                            "host_execution_verified": false
+                        })
                     );
-                } else {
-                    println!(
-                        "Valid {} Catalog: {} entries",
-                        cat.catalog_kind,
-                        cat.entries.len()
-                    );
+                    return Err("Catalog verification failed".into());
                 }
-            }
+                Err(error) => return Err(error),
+            },
         },
         Command::Project { command } => {
             match command {
@@ -291,7 +335,8 @@ fn run() -> Result<(), String> {
                         return Err("project template requires a deployment Catalog with verified Bundle paths".into());
                     }
                     catalog::verify(&cat)?;
-                    authoring::write_template(entry, &output)?;
+                    let zones = catalog::playable_zones(&cat, entry)?;
+                    authoring::write_template(entry, &zones, &output)?;
                     println!("Wrote {} with Plugin {} v{}; authorize its Bundle explicitly or via PM5 Registry", output.display(), entry.plugin_id, entry.plugin_version);
                 }
             }

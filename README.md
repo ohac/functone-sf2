@@ -103,6 +103,14 @@ Registry or explicit `--plugin-bundle ID=PATH`. Read the
 [Catalog v1 specification](docs/GM_CATALOG_V1.md) and
 [AI authoring guide](docs/AI_GM_AUTHORING_GUIDE.md) for lookup and constraints.
 
+Templates now select a correlated, playable Key/Velocity pair from the verified
+per-Zone build plan instead of combining independent range lists. One-shot
+Gate length follows the longest active Sample; looped starters use a bounded
+Gate and Host release. Guest and Host envelopes can multiply when both apply,
+so the generated Project description calls that out. Catalog verification
+reports schema/integrity, physical Bundle/Manifest/Provenance checks, and Host
+execution as distinct states; Host execution is not part of `catalog verify`.
+
 ## GM Catalog and authoring (SF5)
 
 `mkSoundFontGMSet` builds separate external Source Bundles for selected GM

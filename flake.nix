@@ -172,8 +172,16 @@
             fi
             touch "$out"
           '';
+          mixedSoundFontCatalog = pkgs.runCommand "sf5-mixed-soundfont-rejected" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            if python3 ${./scripts/build-gm-catalog.py} "$TMPDIR/deployment.json" "$TMPDIR/portable.json" "$(sha256sum ${gmSoundFont} | cut -d' ' -f1)" 1 percussion_note 51 128 0 "${changedPcm}/bundle" > "$TMPDIR/out.log" 2>&1; then
+              echo 'Bundle built from another SoundFont was accepted into the Catalog' >&2
+              exit 1
+            fi
+            grep -q 'Source SoundFont SHA-256 differs' "$TMPDIR/out.log"
+            touch "$out"
+          '';
         in {
-          inherit first second changedNote changedPcm changedSetting changedDownmixSetting multiZone registry multiZoneRegistry stereoDownmix stereoRegistry gmSet gmSetAlt gmSetCompareCommands unsupportedSelection;
+          inherit first second changedNote changedPcm changedSetting changedDownmixSetting multiZone registry multiZoneRegistry stereoDownmix stereoRegistry gmSet gmSetAlt gmSetCompareCommands unsupportedSelection mixedSoundFontCatalog;
           reproducibility = pkgs.runCommand "sf3-plugin-reproducibility" { nativeBuildInputs = [ pkgs.coreutils pkgs.python3 ]; } ''
             for file in plugin.json module.wasm provenance.json; do
               cmp --silent "${first}/bundle/$file" "${second}/bundle/$file"
@@ -231,9 +239,17 @@
           gm-set-builder = pkgs.runCommand "sf5-gm-plugin-builds" { buildInputs = test.gmSet.plugins; } '' touch "$out" '';
           gm-set-registry = test.gmSet.registry;
           gm-set-catalog = pkgs.runCommand "sf5-catalog-validation" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-            ${packageFor system}/bin/functone-sf2 catalog verify ${test.gmSet.catalog} --json > /dev/null
+            ${packageFor system}/bin/functone-sf2 catalog verify ${test.gmSet.catalog} --json > "$TMPDIR/deployment-status.json"
+            ${packageFor system}/bin/functone-sf2 catalog verify ${test.gmSet.portableCatalog} --json > "$TMPDIR/portable-status.json"
             cp ${test.gmSet.catalog} "$out"
             python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); e=d["entries"]; assert d["catalog_schema_version"] == 1 and len(e) == 4 and [x["kind"] for x in e] == ["melodic_program", "melodic_program", "percussion_note", "percussion_note"] and [x["program_number"] for x in e[:2]] == [0,26] and [x["percussion_note"] for x in e[2:]] == [51,52] and all(x["zone_count"] >= 2 and x["maximum_simultaneous_layers"] == 2 and x["stereo_downmixed"] for x in e) and any("continuous_loop" in x["loop_modes"] for x in e)' "$out"
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["valid"] and d["schema_validated"] and d["catalog_integrity_validated"] and d["bundle_hashes_verified"] and d["manifest_provenance_verified"] and not d["host_execution_verified"]' "$TMPDIR/deployment-status.json"
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["valid"] and d["schema_validated"] and d["catalog_integrity_validated"] and not d["bundle_hashes_verified"] and not d["manifest_provenance_verified"] and not d["host_execution_verified"]' "$TMPDIR/portable-status.json"
+          '';
+          gm-template = pkgs.runCommand "sf5-playable-project-template" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+            ${packageFor system}/bin/functone-sf2 project template --catalog ${test.gmSet.catalog} --program 26 --output "$TMPDIR/template.json"
+            python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); c=json.load(open(sys.argv[2])); e=next(x for x in c["entries"] if x["program_number"]==26); n=p["sequences"]["plugin_notes"]["notes"][0]; key=int(n["pitch"]["value"]); velocity=round(n["amplitude"]*127); plan=json.load(open(e["bundle_ref"].removeprefix("nix-store:").rsplit("/bundle",1)[0]+"/selection-plan.json")); assert any(z["key_range"][0]<=key<=z["key_range"][1] and z["velocity_range"][0]<=velocity<=z["velocity_range"][1] for z in plan["zone_ranges"]); assert p["graphs"]["plugin_voice"]["nodes"]["plugin"]["parameters"]["module_sha256"]["value"]==e["module_sha256"]; assert n["duration"]==n["gate"]' "$TMPDIR/template.json" ${test.gmSet.catalog}
+            cp "$TMPDIR/template.json" "$out"
           '';
           gm-set-reproducibility = pkgs.runCommand "sf5-gm-set-reproducibility" { nativeBuildInputs = [ pkgs.coreutils ]; } ''
             cmp --silent ${test.gmSet.portableCatalog} ${test.gmSetAlt.portableCatalog}
@@ -241,6 +257,14 @@
             touch "$out"
           '';
           gm-set-unsupported-selection = test.unsupportedSelection;
+          gm-catalog-names = pkgs.runCommand "sf5-gm-catalog-name-tests" {
+            nativeBuildInputs = [ pkgs.python3 ];
+            SF2_GM_CATALOG_SCRIPT = ./scripts/build-gm-catalog.py;
+          } ''
+            python3 ${./tests/test_gm_catalog.py}
+            touch "$out"
+          '';
+          gm-catalog-mixed-source-rejected = test.mixedSoundFontCatalog;
           registry-builder-tests = pkgs.runCommand "sf3-registry-builder-tests" {
             nativeBuildInputs = [ pkgs.python3 ];
           } ''

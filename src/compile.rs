@@ -85,6 +85,8 @@ pub struct ZoneRangePlan {
     pub velocity_range: [u8; 2],
     pub loop_mode: String,
     pub envelope_enabled: bool,
+    /// SF2 Volume Envelope stages in seconds, with sustain in centibels.
+    pub envelope: [f64; 6],
     pub effective_frames: u32,
 }
 
@@ -1455,6 +1457,7 @@ fn make_plan(
                 }
                 .into(),
                 envelope_enabled: zone.envelope_enabled,
+                envelope: zone.envelope,
                 effective_frames: zone.effective_end - zone.effective_start,
             })
             .collect(),
