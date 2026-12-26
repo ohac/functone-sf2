@@ -43,11 +43,14 @@ silently losing low bits. SF3/Vorbis and ROM-backed sample references are reject
 ## IR and resolution
 
 See IR_V1.md. Preset and Instrument global/local Generator lists are retained
-separately. Key and Velocity ranges are intersected. Instrument and Sample references
-are bounds-checked. Sample/Loop offsets are checked with signed, checked arithmetic.
-Effective ranges beyond the Sample Header are rejected rather than truncated.
-Unimplemented Generator semantics are preserved raw and called out in the IR warning;
-Modulator records are also preserved raw. No synthesis execution is claimed.
+separately. Key and Velocity ranges are intersected; Sample address offsets use the
+SF2 Sample Generator override rules. Index/reference, range, substitution, sample,
+value, reserved and unknown operator classes are distinguished. Preset-illegal
+Sample/Substitution generators and malformed references are rejected. The IR keeps
+other raw Generator amounts and their per-operator resolution rule so SF2 can
+evaluate defaults and final signal parameters. Modulator records are retained raw
+and not evaluated. Effective ranges beyond the Sample Header are rejected rather
+than truncated. No synthesis execution is claimed.
 
 GM bitmap bytes use bit n%8 in byte n/8, formatted as 32 lowercase hex characters.
 Selection identity includes source file hash, both bitmaps, banks/preset, extraction

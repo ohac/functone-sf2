@@ -119,10 +119,11 @@ fn synthetic_sf2_with_sm24(include_sm24: bool) -> Vec<u8> {
     inst.extend(0u16.to_le_bytes());
     inst.extend(fixed_name("EOI", 20));
     inst.extend(2u16.to_le_bytes());
-    let ibag = [bag(0, 0), bag(2, 0), bag(5, 0)].concat();
+    let ibag = [bag(0, 0), bag(3, 0), bag(6, 0)].concat();
     let igen = [
         range_generator(43, 40, 90),
         generator(51, 1),
+        generator(0, 2),
         range_generator(44, 10, 120),
         generator(0, 1),
         generator(53, 0),
@@ -271,6 +272,25 @@ fn inspect_list_extract_and_canonical_repeat_are_deterministic() {
             .unwrap()
             .iter()
             .any(|entry| entry["operator"] == 51)
+    );
+    let offset_contributions = manifest["selections"][0]["zones"][0]["generator_resolution_inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["operator"] == 0)
+        .unwrap();
+    assert_eq!(
+        offset_contributions["resolution_rule"],
+        "sample_generator; preset_illegal; instrument_local_replaces_global"
+    );
+    assert_eq!(
+        offset_contributions["contributions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["layer"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["instrument_global", "instrument_local"]
     );
     let wav = fs::read(first.join("samples/sample-00000.wav")).unwrap();
     let expected_pcm = [

@@ -31,6 +31,20 @@ preset-global, preset-local, instrument-global and instrument-local origin so a 
 compiler can apply each SF2 operator's individual inheritance rule. Raw Modulators
 are retained but not evaluated.
 
+Each Generator contribution is labeled with its originating layer and an operator
+class rule. SF1 distinguishes Index/Reference, Range, Substitution, Sample, Value,
+reserved, and unknown operators. Key/velocity ranges intersect; instrument-local
+values replace same-operator instrument-global values; preset-local values replace
+same-operator preset-global values before the resulting preset Value contribution is
+added at the instrument destination. Preset-level Sample and Substitution generators
+are rejected. Instrument/Sample references select the next-level object rather than
+being added. Sample address offsets from an Instrument local zone replace same-
+operator global offsets, while distinct fine/coarse offset operators contribute
+together. Full per-operator default-value evaluation is left to the compiler stage;
+raw values and their layers are retained without flattening.
+The resolution classes follow section 9.4 of the
+[SoundFont 2.04 Technical Specification](https://www.synthfont.com/sfspec24.pdf).
+
 Sample WAVs are mono PCM at the source rate. PCM16 smpl is copied byte-for-byte.
 When a matching sm24 chunk exists, its low 8-bit values are combined with each smpl
 signed high word and written as signed PCM24 without normalization or resampling.

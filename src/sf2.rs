@@ -754,6 +754,7 @@ impl Loaded {
         let mut preset_local_seen = false;
         for (gens, mods) in pz {
             validate_zone_reference(&gens, 41, "preset instrument")?;
+            validate_generator_scope(&gens, true)?;
             if !gens
                 .iter()
                 .any(|generator| generator_operator(generator) == 41)
@@ -806,6 +807,7 @@ impl Loaded {
             let mut instrument_local_seen = false;
             for (gens, mods) in iz {
                 validate_zone_reference(&gens, 53, "instrument sample")?;
+                validate_generator_scope(&gens, false)?;
                 if !gens
                     .iter()
                     .any(|generator| generator_operator(generator) == 53)
@@ -834,11 +836,11 @@ impl Loaded {
                 let mut key = [0, 127];
                 let mut vel = [0, 127];
                 for list in [p_global, pgens.as_slice(), i_global, igens.as_slice()] {
-                    if let Some(range) = generator_range(list, 43) {
+                    if let Some(range) = generator_range_for_zone(list, 43) {
                         key[0] = key[0].max(range[0]);
                         key[1] = key[1].min(range[1]);
                     }
-                    if let Some(range) = generator_range(list, 44) {
+                    if let Some(range) = generator_range_for_zone(list, 44) {
                         vel[0] = vel[0].max(range[0]);
                         vel[1] = vel[1].min(range[1]);
                     }
@@ -847,10 +849,8 @@ impl Loaded {
                     continue;
                 }
                 let sample = &h.sample_headers[sample_index];
-                let (effective_sample_range, effective_loop_range) = effective_ranges(
-                    sample,
-                    [p_global, pgens.as_slice(), i_global, igens.as_slice()],
-                )?;
+                let (effective_sample_range, effective_loop_range) =
+                    effective_ranges(sample, i_global, &igens)?;
                 let mut unsupported_modulators = Vec::new();
                 for m in pmods_global
                     .iter()
@@ -892,6 +892,32 @@ fn validate_zone_reference(gens: &[Generator], operator: u16, label: &str) -> Re
         .is_some_and(|generator| !matches!(generator.amount, SfAmount::U16(_)))
     {
         return Err(format!("zone has invalid {label} reference type"));
+    }
+    if !matching.is_empty()
+        && gens
+            .last()
+            .is_none_or(|generator| generator_operator(generator) != operator)
+    {
+        return Err(format!(
+            "zone {label} reference must be its final Generator"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_generator_scope(gens: &[Generator], preset_level: bool) -> Result<(), String> {
+    for generator in gens {
+        let operator = generator_operator(generator);
+        let sample_or_substitution =
+            matches!(operator, 0..=4 | 12 | 45 | 46 | 47 | 50 | 53 | 54 | 57 | 58);
+        if preset_level && sample_or_substitution {
+            return Err(format!(
+                "Generator operator {operator} is not legal in a Preset zone"
+            ));
+        }
+        if !preset_level && operator == 41 {
+            return Err("instrumentID is not legal in an Instrument zone".into());
+        }
     }
     Ok(())
 }
@@ -944,13 +970,30 @@ fn generator_u16(gens: &[Generator], operator: u16) -> Option<u16> {
             _ => None,
         })
 }
-fn generator_range(gens: &[Generator], operator: u16) -> Option<[u8; 2]> {
+fn generator_i16(gens: &[Generator], operator: u16) -> Option<i16> {
     gens.iter()
-        .find(|g| generator_operator(g) == operator)
-        .and_then(|g| match g.amount {
-            SfAmount::Range(x) => Some([x.low, x.high]),
+        .find(|generator| generator_operator(generator) == operator)
+        .and_then(|generator| match generator.amount {
+            SfAmount::I16(amount) => Some(amount),
             _ => None,
         })
+}
+fn generator_range_for_zone(gens: &[Generator], operator: u16) -> Option<[u8; 2]> {
+    let position = gens
+        .iter()
+        .position(|g| generator_operator(g) == operator)?;
+    let valid_position = match operator {
+        43 => position == 0,
+        44 => position == 0 || (position == 1 && generator_operator(gens.first()?) == 43),
+        _ => false,
+    };
+    if !valid_position {
+        return None;
+    }
+    gens.get(position).and_then(|g| match g.amount {
+        SfAmount::Range(x) => Some([x.low, x.high]),
+        _ => None,
+    })
 }
 fn generator_values(gens: &[Generator]) -> Vec<GeneratorValue> {
     gens.iter()
@@ -1014,40 +1057,35 @@ fn raw_modulator(m: &Modulator) -> RawModulator {
 
 fn effective_ranges(
     sample: &SampleHeader,
-    layers: [&[Generator]; 4],
+    instrument_global: &[Generator],
+    instrument_local: &[Generator],
 ) -> Result<([u32; 2], Option<[u32; 2]>), String> {
     let mut offsets = [0i64; 4];
-    for gens in layers {
-        for generator in gens {
-            let op = generator_operator(generator);
-            let amount = match generator.amount {
-                SfAmount::I16(value) => value as i64,
-                _ => continue,
-            };
-            let slot = match op {
-                0 => Some(0),
-                1 => Some(1),
-                2 => Some(2),
-                3 => Some(3),
-                4 => Some(0),
-                12 => Some(1),
-                45 => Some(2),
-                50 => Some(3),
-                _ => None,
-            };
-            if let Some(slot) = slot {
-                let scaled = if matches!(op, 4 | 12 | 45 | 50) {
-                    amount
-                        .checked_mul(32768)
-                        .ok_or("coarse sample offset overflow")?
-                } else {
-                    amount
-                };
-                offsets[slot] = offsets[slot]
-                    .checked_add(scaled)
-                    .ok_or("sample offset overflow")?;
-            }
-        }
+    for (operator, slot) in [
+        (0, 0),
+        (1, 1),
+        (2, 2),
+        (3, 3),
+        (4, 0),
+        (12, 1),
+        (45, 2),
+        (50, 3),
+    ] {
+        let Some(amount) = generator_i16(instrument_local, operator)
+            .or_else(|| generator_i16(instrument_global, operator))
+        else {
+            continue;
+        };
+        let scaled = if matches!(operator, 4 | 12 | 45 | 50) {
+            (amount as i64)
+                .checked_mul(32768)
+                .ok_or("coarse sample offset overflow")?
+        } else {
+            amount as i64
+        };
+        offsets[slot] = offsets[slot]
+            .checked_add(scaled)
+            .ok_or("sample offset overflow")?;
     }
     let start = (sample.start as i64)
         .checked_add(offsets[0])
@@ -1103,14 +1141,22 @@ fn combined_generators(zone: &ZoneData) -> Vec<GeneratorResolution> {
         .into_iter()
         .map(|(operator, contributions)| {
             let resolution_rule = match operator {
-                41 | 53 => "reference_generator; zone-local reference selects child".into(),
+                41 => "index_generator; preset-local reference selects Instrument".into(),
+                53 => "index_generator; instrument-local reference selects Sample".into(),
                 43 | 44 => "key_or_velocity_range_intersection_across_layers".into(),
-                0 | 1 | 2 | 3 | 4 | 12 | 45 | 50 => {
-                    "sample_address_offset_addition_checked_during_extraction".into()
+                0..=4 | 12 | 45 | 50 | 54 | 57 | 58 => {
+                    "sample_generator; preset_illegal; instrument_local_replaces_global".into()
                 }
-                _ => {
-                    "spec_specific_layer_resolution_deferred; all_raw_layer_values_preserved".into()
+                46 | 47 => {
+                    "substitution_generator; preset_illegal; instrument_local_replaces_global".into()
                 }
+                14 | 18..=20 | 42 | 49 | 55 | 59 | 60 => {
+                    "reserved_or_unused_operator; retained_raw; specification_says_ignore".into()
+                }
+                5..=13 | 15..=17 | 21..=41 | 48 | 51 | 52 | 56 => {
+                    "value_generator; instrument_local_over_global; preset_local_overrides_global_then_adds".into()
+                }
+                _ => "unknown_operator; retained_raw_without_interpretation".into(),
             };
             GeneratorResolution {
                 operator,
