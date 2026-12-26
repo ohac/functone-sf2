@@ -22,9 +22,11 @@ v1, independent per-selection Nix bundles, PM5 Registry composition, JSON
 discovery filters, and a non-overwriting Project v1 Source template helper.
 
 SF6 evaluates real licensed/local SoundFonts, but does not claim broad GM
-compatibility: several common melodic presets exceed current Zone or envelope
-limits. The compatibility matrix, reference comparison, available listening
-fixtures and completion conditions are in [`SF6_COMPATIBILITY_MATRIX.md`](SF6_COMPATIBILITY_MATRIX.md),
+compatibility. SF6.1 expanded the multi-Zone envelope range and descriptor
+policy; MuseScore Piano still exceeds the unchanged 16 MiB embedded PCM cap,
+and full Modulator support and listening coverage remain outstanding. The
+compatibility matrix, reference comparison, available listening fixtures and
+completion conditions are in [`SF6_COMPATIBILITY_MATRIX.md`](SF6_COMPATIBILITY_MATRIX.md),
 [`SF6_LISTENING_GUIDE.md`](SF6_LISTENING_GUIDE.md), and
 [`SF6_COMPLETION.md`](SF6_COMPLETION.md). SF6 remains In progress until the
 documented compatibility gaps are addressed and evaluated.

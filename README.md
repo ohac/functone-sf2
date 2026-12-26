@@ -127,8 +127,11 @@ by the Host. See [GM Catalog v1](docs/GM_CATALOG_V1.md), the
 SF6 has evaluated the MIT-licensed MuseScore General v0.2 SoundFont and the
 locally available GPL-2 TimGM6mb SoundFont. Evaluation files and generated
 audio were kept outside this repository; no SoundFont samples, generated
-WASM, or WAV files are included. Several common melodic presets currently
-exceed compiler limits (Zone count or envelope timecents), so SF6 is still
-In progress. See the [compatibility matrix](docs/SF6_COMPATIBILITY_MATRIX.md),
+WASM, or WAV files are included. SF6.1 accepts specification-range Volume
+Envelope timecents in the multi-Zone engine and supports up to 512 Zone
+descriptors / 256 physical Samples while keeping eight simultaneous layers,
+16 MiB PCM, 32 MiB Module, and 64 MiB Guest limits. MuseScore's Piano still
+exceeds the PCM limit and remains rejected; unsupported Modulators remain
+approximations. SF6 is still In progress pending listening evaluation. See the [compatibility matrix](docs/SF6_COMPATIBILITY_MATRIX.md),
 [listening guide](docs/SF6_LISTENING_GUIDE.md), and
 [completion record](docs/SF6_COMPLETION.md).

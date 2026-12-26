@@ -12,40 +12,65 @@ evaluation: <https://ftp-osl.osuosl.org/pub/musescore/soundfont/MuseScore_Genera
 No file was placed in Git, Git LFS, a public cache, or a release. License
 identification is not a legal opinion about a particular downstream use.
 
-## Selection and compiler results
+## Selection and SF6.1 Plan re-evaluation
 
 The selections were GM Programs 0, 4, 26, 32, 33 and percussion Notes 38, 42,
-51. The two files expose the following resolved-zone results. `Plan/compile`
-means the `--all-zones --approximate --downmix-stereo` plan and compile path;
-when a plan rejected a selection, compile was not treated as successful.
+51. Counts below are the extracted selections from SF6. SF6.1 re-evaluates
+them with `--all-zones --approximate --downmix-stereo`. A successful Plan is
+not by itself a newly compiled Module or completed Project Render.
 
-| Selection | MuseScore General zones / unique samples / PCM bytes | TimGM zones / unique samples / PCM bytes | MuseScore result | TimGM result |
-|---|---:|---:|---|---|
-| Program 0 Acoustic Grand Piano | 492 / 144 / 100,374,740 | 33 / 9 / 181,844 | Rejected: 492 zones exceeds 32; envelope timecents 7095 exceeds supported range | Rejected: 33 zones exceeds 32; timecents 6001 exceeds range |
-| Program 4 Electric Piano 1 | 117 / 13 / 1,596,892 | 18 / 12 / 26,246 | Rejected: zone count and timecents 5573 | Rejected: timecents 5784 |
-| Program 26 Jazz Guitar | 216 / 12 / 833,546 | 13 / 8 / 21,648 | Rejected: zone count and timecents 6938 | Rejected: timecents 5168 |
-| Program 32 Acoustic Bass | 10 / 9 / 926,336 | 5 / 3 / 13,056 | All-zone plan rejected at timecents 5830; selected Zone 7 compiled | All-zone compile succeeded |
-| Program 33 Fingered Bass | 9 / 9 / 1,332,512 | 5 / 3 / 4,516 | Rejected: timecents 6386 | Rejected: timecents 5168 |
-| Drum 38 Acoustic Snare | 7 / 1 / 41,280 | 1 / 1 / 10,800 | Plan/compile/Host passed | Plan/compile/Host passed |
-| Drum 42 Closed Hi-Hat | 1 / 1 / 62,720 | 1 / 1 / 5,206 | Plan/compile/Host passed | Plan/compile/Host passed |
-| Drum 51 Ride Cymbal 1 | 1 / 1 / 227,840 | 1 / 1 / 17,212 | Rejected: envelope timecents 6590 (release 5186) | Plan/compile/Host passed |
+| Selection | Muse zones / samples / PCM bytes | TimGM zones / samples / PCM bytes | Max logical layers Muse / TimGM | MuseScore General SF6.1 | TimGM6mb SF6.1 |
+|---|---:|---:|---:|---|---|
+| Program 0 Acoustic Grand Piano | 492 / 144 / 100,374,740 | 33 / 9 / 181,844 | 1 / 1 | PCM cap rejection | Compile + Host Plugin Test; 201,608 B |
+| Program 4 Electric Piano 1 | 117 / 13 / 1,596,892 | 18 / 12 / 26,246 | 1 / 2 | Compile + Host Plugin Test; 1,630,365 B | Compile + Host Plugin Test; 44,208 B |
+| Program 26 Jazz Guitar | 216 / 12 / 833,546 | 13 / 8 / 21,648 | 2 / 1 | Compile + Host Plugin Test; 878,876 B | Compile + Host Project Render; 39,334 B |
+| Program 32 Acoustic Bass | 10 / 9 / 926,336 | 5 / 3 / 13,056 | 1 / 1 | Compile + Host Plugin Test; 943,155 B | Compile + Host Project Render; 29,320 B |
+| Program 33 Fingered Bass | 9 / 9 / 1,332,512 | 5 / 3 / 4,516 | 1 / 1 | Compile + Host Plugin Test; 1,349,273 B | Compile + Host Plugin Test; 20,865 B |
+| Drum 38 Acoustic Snare | 7 / 1 / 41,280 | 1 / 1 / 10,800 | 1 / 1 | Compile + Host Plugin Test; 57,488 B | Compile + Host Plugin Test; 24,915 B |
+| Drum 42 Closed Hi-Hat | 1 / 1 / 62,720 | 1 / 1 / 5,206 | 1 / 1 | Compile + Host Plugin Test; 76,840 B | Compile + Host Plugin Test; 19,333 B |
+| Drum 51 Ride Cymbal 1 | 1 / 1 / 227,840 | 1 / 1 / 17,212 | 1 / 1 | Compile + Host Plugin Test; 241,961 B | Compile + Host Project Render; 31,451 B |
 
-Host validation and render were exercised for TimGM’s bass Program 32 and
-Drums 38, 42, 51. MuseScore’s bass Zone 7, snare and hi-hat bundles passed
-compile/Host tests. The table distinguishes a successful bundle test from a
-successful Project workflow; the end-to-end PM5/Catalog Project workflow was
-run for TimGM bass, snare, hi-hat and ride, and for the MuseScore hi-hat.
+Maximum logical-layer counts above were independently enumerated from each
+extracted Key/Velocity range over the full 128 x 128 MIDI domain, coalescing
+stereo-linked companions. They are a selection-range analysis, not Fuel or
+timing measurements.
 
-The listed timecents values are rejected by current compiler bounds
-(`-12000..=5000`, with a further 120-second bound). `--approximate` records
-unsupported SF2 behavior such as the Modulator matrix; it does not authorize
-clamping envelope values. The per-selection extracted PCM sum was 105,395,866
+The SF6.1 multizone engine has a separate Build Identity from the prior
+one-shot output. All 16 requested all-Zone selections were freshly compiled,
+except MuseScore Program 0, which is rejected because its 100,374,740-byte
+PCM exceeds the unchanged 16 MiB cap. Every generated Module passed the
+plugin-enabled Host's `plugin test`. TimGM guitar, bass, and ride Bundles also
+passed full Project Validate/Render in the listening fixtures below.
+
+SF6 values that previously blocked compilation included 5168, 5186, 5573,
+5784, 5830, 6001, 6386, 6590, 6938, and 7095. They now fit the SF2 2.04
+stage-specific ranges: delay/hold through 5000; attack/decay/release through
+8000. `--approximate` still does not authorize clamping envelope values. The
+per-selection extracted PCM sum was 105,395,866
 bytes for MuseScore General and 280,528 bytes for TimGM6mb. Extraction of the
 eight MuseScore selections took 31.025 s on this host. No peak RSS was captured
 for extraction. Sample WAV containers make the on-disk extracted directory
 larger than the raw PCM sum.
 
 ## Host outputs and resource observations
+
+### Fresh SF6.1 multizone result
+
+| Case | Zones / unique Samples / PCM bytes | Module bytes and SHA-256 | Host result |
+|---|---:|---|---|
+| MuseScore Electric Piano 1, Program 4, all Zones | 117 / 13 / 1,596,892 | 1,630,365; `70af405b9ae07144ad35eff08b8a03b906be9910e315e9074535e54e26df061b` | Plugin Test, Project Validate, full Render, repeat Render, Node Output, Stem, and Exact Range passed; full WAV SHA `25b7f033cc27ad0762ff5c977449e2f9f1be1f18b0628304416bd73beaebd74e` |
+
+The Engine 2 Project report measured 48 kHz mono PCM24, 60,000 frames,
+−18.06 dBFS peak and −28.88 dBFS RMS. Render command time was about 60 ms
+for this short Project on this host. Full/Node/Stem output bytes matched and
+the Exact Range PCM matched the first 24,000 full-render frames. This is a
+single listening/compatibility fixture, not a quality rating.
+
+The separate synthetic 512-Zone bundle was 80,826 Module bytes with 65,536
+estimated descriptor bytes and 327,686 estimated Guest Memory bytes. The
+Host Plugin Test completed with one active layer. These measurements do not
+include an observable Guest peak RSS or Fuel count; the Host does not expose
+those measurements.
 
 | Case | Module bytes | Project output, PCM SHA-256 | Peak / RMS / spectral centroid |
 |---|---:|---|---|
@@ -66,9 +91,12 @@ build and is not an isolated render-time measurement.
 
 ## Compatibility limits observed
 
-The primary blockers are compiler envelope-timecents bounds and the 32-zone
-limit. Large piano/guitar presets are not reduced automatically. The all-zone
-Ride in MuseScore additionally has release timecents above the current bound.
+The former envelope-timecents and 32-Zone blockers are removed for the
+multizone engine. MuseScore Acoustic Grand Piano remains rejected because its
+100,374,740 embedded PCM bytes exceed the unchanged 16 MiB per-Plugin cap; it
+is not thinned or sampled down. All other 15 selections compiled and passed
+Host Plugin Test. Eight representative TimGM listening Projects also passed
+Validate and Render, repeat PCM comparison, and Exact Range prefix comparison.
 Unsupported Modulators are preserved in IR/provenance, but do not run in the
 Guest. The compiler's velocity approximation can change level without
 reproducing SoundFont default velocity modulators; this was visible in the
@@ -81,6 +109,6 @@ index. It now accepts the SF2 terminal record index (`count - 1`) as well as
 the legacy one-past form generated by older synthetic fixtures; values beyond
 the table are still rejected. This change enabled the TimGM file to parse.
 
-No External SoundFont was evaluated with a reference runtime beyond the
-hi-hat fixture described in the listening guide. No real soundfont claim is
-made for other Programs or environments.
+No additional External SoundFont was evaluated with a reference runtime
+beyond the MuseScore hi-hat fixture described in the listening guide. No
+cross-synth quality comparison is claimed for other Programs or environments.

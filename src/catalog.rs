@@ -10,6 +10,7 @@ use std::{
 pub const CATALOG_SCHEMA_VERSION: u32 = 1;
 const MAX_CATALOG_BYTES: u64 = 1024 * 1024;
 const MAX_CATALOG_ENTRIES: usize = 256;
+const MAX_CATALOG_ZONES_PER_SELECTION: usize = 512;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -240,7 +241,7 @@ pub fn validate(catalog: &Catalog) -> Result<(), String> {
             || entry.soundfont_preset_name.is_empty()
             || entry.soundfont_program > 127
             || entry.zone_count == 0
-            || entry.zone_count > 32
+            || entry.zone_count > MAX_CATALOG_ZONES_PER_SELECTION
             || entry.maximum_simultaneous_layers == 0
             || entry.maximum_simultaneous_layers > 8
             || entry.maximum_simultaneous_layers > entry.zone_count
@@ -282,8 +283,8 @@ pub fn validate(catalog: &Catalog) -> Result<(), String> {
         validate_ranges(&entry.velocity_ranges, "Velocity")?;
         if entry.key_ranges.is_empty()
             || entry.velocity_ranges.is_empty()
-            || entry.key_ranges.len() > 32
-            || entry.velocity_ranges.len() > 32
+            || entry.key_ranges.len() > MAX_CATALOG_ZONES_PER_SELECTION
+            || entry.velocity_ranges.len() > MAX_CATALOG_ZONES_PER_SELECTION
         {
             return Err("Catalog entry must declare Key and Velocity ranges".into());
         }
@@ -481,7 +482,10 @@ pub fn playable_zones(
         }
         None => return Err("multi-Zone Catalog entry has no correlated Key/Velocity Plan".into()),
     };
-    if zones.is_empty() || zones.len() > 32 || zones.len() != entry.zone_count {
+    if zones.is_empty()
+        || zones.len() > MAX_CATALOG_ZONES_PER_SELECTION
+        || zones.len() != entry.zone_count
+    {
         return Err("selection Plan Zone count does not match the Catalog entry".into());
     }
     let mut result = Vec::with_capacity(zones.len());

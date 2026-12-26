@@ -21,6 +21,11 @@ static MEMORY: GuestMemoryBytes = GuestMemoryBytes([const { AtomicU8::new(0) }; 
 static NEXT: AtomicU32 = AtomicU32::new(ALLOC_START);
 static DEPTH: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicU32 = AtomicU32::new(0);
+const MAX_ACTIVE_LAYERS: usize = 8;
+const MAX_ZONE_DESCRIPTORS: usize = 512;
+static ACTIVE_ZONE_COUNT: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_ZONE_INDICES: [AtomicU32; MAX_ACTIVE_LAYERS] =
+    [const { AtomicU32::new(0) }; MAX_ACTIVE_LAYERS];
 static HANDLE: AtomicU32 = AtomicU32::new(1);
 static PREVIOUS: [AtomicU32; ALLOCATION_COUNT] = [const { AtomicU32::new(0) }; ALLOCATION_COUNT];
 static POINTER: [AtomicU32; ALLOCATION_COUNT] = [const { AtomicU32::new(0) }; ALLOCATION_COUNT];
@@ -45,6 +50,8 @@ pub struct ZoneDescriptor {
     pub loop_range: [u32; 2],
     pub envelope_enabled: bool,
     pub envelope: [f64; 6],
+    pub keynum_to_hold_timecents_per_key: i16,
+    pub keynum_to_decay_timecents_per_key: i16,
 }
 
 #[allow(unsafe_code)] // ABI symbol export; the function body remains safe Rust.
@@ -139,6 +146,24 @@ pub extern "C" fn functone_create(ptr: u32, len: u32) -> u32 {
     {
         return 0;
     }
+    if embedded::MULTI_ZONE {
+        if embedded::ZONES.is_empty() || embedded::ZONES.len() > MAX_ZONE_DESCRIPTORS {
+            return 0;
+        }
+        let Some(key) = midi_key_from_frequency(context.frequency_hz) else {
+            return 0;
+        };
+        let velocity = midi_velocity(context.velocity);
+        let Some((active_indices, active_count)) = select_active_zones(embedded::ZONES, key, velocity) else {
+            return 0;
+        };
+        for (slot, index) in active_indices.iter().take(active_count).enumerate() {
+            ACTIVE_ZONE_INDICES[slot].store(u32::from(*index), Ordering::Relaxed);
+        }
+        ACTIVE_ZONE_COUNT.store(active_count as u8, Ordering::Relaxed);
+    } else {
+        ACTIVE_ZONE_COUNT.store(0, Ordering::Relaxed);
+    }
     let handle = HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
     ACTIVE.store(handle, Ordering::Relaxed);
     handle
@@ -221,6 +246,9 @@ pub extern "C" fn functone_process(ptr: u32, len: u32) -> u32 {
                 request.context.gate_frames,
                 request.context.sample_rate,
                 embedded::ENVELOPE_SECONDS,
+                key_note.clamp(0, 127) as u8,
+                0,
+                0,
             )
         } else {
             1.0
@@ -258,22 +286,26 @@ pub extern "C" fn functone_process(ptr: u32, len: u32) -> u32 {
 }
 
 fn process_multizone(request: &ProcessRequestV1) -> u32 {
-    if embedded::ZONES.is_empty() || embedded::ZONES.len() > 32 {
+    if embedded::ZONES.is_empty() || embedded::ZONES.len() > MAX_ZONE_DESCRIPTORS {
         return StatusV1::PluginError as u32;
     }
     let Some(key) = midi_key_from_frequency(request.context.frequency_hz) else {
         return StatusV1::InvalidRequest as u32;
     };
-    let velocity = midi_velocity(request.context.velocity);
+    let active_count = usize::from(ACTIVE_ZONE_COUNT.load(Ordering::Relaxed));
+    if active_count > MAX_ACTIVE_LAYERS {
+        return StatusV1::PluginError as u32;
+    }
     for frame in 0..request.frame_count {
         let Some(absolute) = request.start_frame.checked_add(u64::from(frame)) else {
             return StatusV1::InvalidRequest as u32;
         };
         let mut sum_q60 = 0_i128;
-        for zone in embedded::ZONES {
-            if !zone_matches(zone, key, velocity) {
-                continue;
-            }
+        for active_index in 0..active_count {
+            let zone_index = ACTIVE_ZONE_INDICES[active_index].load(Ordering::Relaxed) as usize;
+            let Some(zone) = embedded::ZONES.get(zone_index) else {
+                return StatusV1::PluginError as u32;
+            };
             if zone.effective_start >= zone.effective_end
                 || zone.effective_end > zone.sample_frames
                 || !matches!(zone.pcm_bits, 16 | 24 | 32)
@@ -330,6 +362,9 @@ fn process_multizone(request: &ProcessRequestV1) -> u32 {
                     request.context.gate_frames,
                     request.context.sample_rate,
                     zone.envelope,
+                    key as u8,
+                    zone.keynum_to_hold_timecents_per_key,
+                    zone.keynum_to_decay_timecents_per_key,
                 )
             } else {
                 1.0
@@ -373,6 +408,28 @@ fn zone_matches(zone: &ZoneDescriptor, key: i16, velocity: i16) -> bool {
         && key <= i16::from(zone.key_range[1])
         && velocity >= i16::from(zone.velocity_range[0])
         && velocity <= i16::from(zone.velocity_range[1])
+}
+
+fn select_active_zones(
+    zones: &[ZoneDescriptor],
+    key: i16,
+    velocity: i16,
+) -> Option<([u16; MAX_ACTIVE_LAYERS], usize)> {
+    if zones.len() > MAX_ZONE_DESCRIPTORS {
+        return None;
+    }
+    let mut indices = [0_u16; MAX_ACTIVE_LAYERS];
+    let mut count = 0;
+    for (index, zone) in zones.iter().enumerate() {
+        if zone_matches(zone, key, velocity) {
+            if count == MAX_ACTIVE_LAYERS {
+                return None;
+            }
+            indices[count] = u16::try_from(index).ok()?;
+            count += 1;
+        }
+    }
+    Some((indices, count))
 }
 
 fn q60_layer_contribution(sample_q28: f64, gain: f64) -> Option<i128> {
@@ -508,8 +565,22 @@ fn next_sample_index(
     next.min(u64::from(pcm_frames).saturating_sub(1))
 }
 
-fn envelope_gain(frame: u64, gate_frames: u64, sample_rate: u32, envelope: [f64; 6]) -> f64 {
+fn envelope_gain(
+    frame: u64,
+    gate_frames: u64,
+    sample_rate: u32,
+    envelope: [f64; 6],
+    key: u8,
+    hold_key_scale: i16,
+    decay_key_scale: i16,
+) -> f64 {
     let [delay, attack, hold, decay, sustain_cb, release] = envelope;
+    let key_delta = 60_i32 - i32::from(key);
+    let hold = hold * 2.0_f64.powf(f64::from(key_delta * i32::from(hold_key_scale)) / 1200.0);
+    let decay = decay * 2.0_f64.powf(f64::from(key_delta * i32::from(decay_key_scale)) / 1200.0);
+    if !hold.is_finite() || !decay.is_finite() {
+        return 0.0;
+    }
     let t = frame as f64 / f64::from(sample_rate);
     let sustain = 10.0_f64.powf(-sustain_cb / 200.0);
     let level_at = |time: f64| {
@@ -552,6 +623,7 @@ pub extern "C" fn functone_destroy(ptr: u32, len: u32) -> u32 {
         return StatusV1::InvalidHandle as u32;
     }
     ACTIVE.store(0, Ordering::Relaxed);
+    ACTIVE_ZONE_COUNT.store(0, Ordering::Relaxed);
     StatusV1::Ok as u32
 }
 
@@ -640,9 +712,11 @@ fn write_i32(ptr: u32, value: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::MAX_ZONE_DESCRIPTORS;
     use super::{
         envelope_gain, finish_layer_mix_q28, midi_key_from_frequency, midi_velocity,
-        next_sample_index, playback_position, q60_layer_contribution, zone_matches, ZoneDescriptor,
+        next_sample_index, playback_position, q60_layer_contribution, select_active_zones,
+        zone_matches, ZoneDescriptor,
     };
 
     fn zone(key_range: [u8; 2], velocity_range: [u8; 2]) -> ZoneDescriptor {
@@ -663,6 +737,8 @@ mod tests {
             loop_range: [0, 0],
             envelope_enabled: false,
             envelope: [0.0; 6],
+            keynum_to_hold_timecents_per_key: 0,
+            keynum_to_decay_timecents_per_key: 0,
         }
     }
 
@@ -688,11 +764,20 @@ mod tests {
     #[test]
     fn volume_envelope_applies_linear_stages_and_gate_release() {
         let settings = [0.0, 2.0, 0.0, 2.0, 200.0, 2.0];
-        assert_eq!(envelope_gain(0, 4, 1, settings), 0.0);
-        assert_eq!(envelope_gain(2, 4, 1, settings), 1.0);
-        assert!((envelope_gain(4, 4, 1, settings) - 0.1).abs() < 1e-12);
-        assert!((envelope_gain(5, 4, 1, settings) - 0.05).abs() < 1e-12);
-        assert_eq!(envelope_gain(6, 4, 1, settings), 0.0);
+        assert_eq!(envelope_gain(0, 4, 1, settings, 60, 0, 0), 0.0);
+        assert_eq!(envelope_gain(2, 4, 1, settings, 60, 0, 0), 1.0);
+        assert!((envelope_gain(4, 4, 1, settings, 60, 0, 0) - 0.1).abs() < 1e-12);
+        assert!((envelope_gain(5, 4, 1, settings, 60, 0, 0) - 0.05).abs() < 1e-12);
+        assert_eq!(envelope_gain(6, 4, 1, settings, 60, 0, 0), 0.0);
+    }
+
+    #[test]
+    fn key_number_scaling_doubles_lower_key_hold_and_decay_time() {
+        let settings = [0.0, 1.0, 1.0, 1.0, 200.0, 1.0];
+        let low_key_before_release = envelope_gain(3, 4, 1, settings, 48, 100, 100);
+        let center_key_before_release = envelope_gain(3, 4, 1, settings, 60, 100, 100);
+        assert_eq!(low_key_before_release, 1.0);
+        assert!(center_key_before_release < low_key_before_release);
     }
 
     #[test]
@@ -718,6 +803,31 @@ mod tests {
         assert_eq!(midi_velocity(0.5), 64);
         assert_eq!(midi_velocity(126.0 / 127.0), 126);
         assert_eq!(midi_velocity(1.0), 127);
+    }
+
+    #[test]
+    fn create_selection_scales_to_512_descriptors_but_caps_active_layers_at_eight() {
+        let mut zones = Vec::with_capacity(512);
+        for key in 0..128_u8 {
+            for velocity in 0..4_u8 {
+                zones.push(zone(
+                    [key, key],
+                    [velocity * 32, if velocity == 3 { 127 } else { velocity * 32 + 31 }],
+                ));
+            }
+        }
+        let (active, count) = select_active_zones(&zones, 60, 64).unwrap();
+        assert_eq!(zones.len(), MAX_ZONE_DESCRIPTORS);
+        assert_eq!(count, 1);
+        assert_eq!(usize::from(active[0]), 60 * 4 + 2);
+        zones.truncate(9);
+        for item in &mut zones {
+            item.key_range = [60, 60];
+            item.velocity_range = [64, 64];
+        }
+        assert!(select_active_zones(&zones, 60, 64).is_none());
+        zones.truncate(8);
+        assert_eq!(select_active_zones(&zones, 60, 64).unwrap().1, 8);
     }
 
     #[test]

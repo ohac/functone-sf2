@@ -11,15 +11,17 @@ use std::{
 
 const IR_SCHEMA_VERSION: u32 = 1;
 const ENGINE_VERSION: &str = "sf4-zone-engine-1";
+const MULTI_ZONE_ENGINE_VERSION: &str = "sf4-multizone-engine-2";
 const ABI_VERSION: u32 = 1;
 const MAX_IR_JSON_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL_SAMPLE_WAV_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_EMBEDDED_PCM_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MODULE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_GUEST_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_ZONE_COUNT: usize = 32;
-const MAX_UNIQUE_SAMPLE_COUNT: usize = 32;
+const MAX_ZONE_COUNT: usize = 512;
+const MAX_UNIQUE_SAMPLE_COUNT: usize = 256;
 const MAX_SIMULTANEOUS_LAYERS: usize = 8;
+const ESTIMATED_ZONE_DESCRIPTOR_BYTES: u64 = 128;
 const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -67,6 +69,8 @@ pub struct CompilePlan {
     pub logical_layer_count: usize,
     pub downmix_method: String,
     pub max_simultaneous_layers: usize,
+    pub estimated_descriptor_bytes: u64,
+    pub estimated_guest_memory_bytes: u64,
     pub all_zones: bool,
     pub zone_ranges: Vec<ZoneRangePlan>,
     pub max_process_block_frames: u32,
@@ -87,6 +91,8 @@ pub struct ZoneRangePlan {
     pub envelope_enabled: bool,
     /// SF2 Volume Envelope stages in seconds, with sustain in centibels.
     pub envelope: [f64; 6],
+    pub keynum_to_hold_timecents_per_key: i16,
+    pub keynum_to_decay_timecents_per_key: i16,
     pub effective_frames: u32,
 }
 
@@ -393,6 +399,8 @@ struct RuntimeZone {
     loop_range: [u32; 2],
     envelope_enabled: bool,
     envelope: [f64; 6],
+    keynum_to_hold_timecents_per_key: i16,
+    keynum_to_decay_timecents_per_key: i16,
     stereo_pair: bool,
 }
 
@@ -410,7 +418,7 @@ impl LoadedIr {
                 options.zone_index.unwrap_or(0)
             };
             first_options.zone_index = Some(selection_zone_count);
-            let mut loaded = Self::load_one(root, &first_options, true)?;
+            let mut loaded = Self::load_one(root, &first_options, true, true)?;
             let selection_count = loaded.selection.zones.len();
             if selection_count == 0 || selection_count > MAX_ZONE_COUNT {
                 return Err(format!(
@@ -442,7 +450,7 @@ impl LoadedIr {
                 } else {
                     let mut zone_options = first_options.clone();
                     zone_options.zone_index = Some(index);
-                    Self::load_one(root, &zone_options, false)?
+                    Self::load_one(root, &zone_options, false, true)?
                 };
                 ignored_features.extend(zone.ignored_features.iter().cloned());
                 source_sample_ids.insert(zone.sample.sample_index);
@@ -469,7 +477,7 @@ impl LoadedIr {
                     for companion_index in companion_indices.iter().copied() {
                         let mut companion_options = first_options.clone();
                         companion_options.zone_index = Some(companion_index);
-                        let companion = Self::load_one(root, &companion_options, false)?;
+                        let companion = Self::load_one(root, &companion_options, false, true)?;
                         if same_stereo_layer_config(
                             &zone.runtime_zones[0],
                             &companion.runtime_zones[0],
@@ -507,7 +515,7 @@ impl LoadedIr {
             loaded.downmix_stereo = options.downmix_stereo;
             return Ok(loaded);
         }
-        Self::load_one(root, options, true)
+        Self::load_one(root, options, true, false)
     }
 
     fn clone_for_zone(&self) -> Self {
@@ -544,6 +552,7 @@ impl LoadedIr {
         root: &Path,
         options: &CompileOptions,
         validate_all_sample_payloads: bool,
+        multi_zone_engine: bool,
     ) -> Result<Self, String> {
         let root_meta = fs::symlink_metadata(root)
             .map_err(|error| format!("cannot inspect IR directory: {error}"))?;
@@ -821,7 +830,7 @@ impl LoadedIr {
         let ignored_generators = zone
             .generator_resolution_inputs
             .iter()
-            .filter(|item| !supported_generator(item.operator))
+            .filter(|item| !supported_generator(item.operator, multi_zone_engine))
             .map(|item| item.operator)
             .collect::<BTreeSet<_>>();
         if !ignored_generators.is_empty() {
@@ -840,13 +849,42 @@ impl LoadedIr {
             );
         }
         let envelope = [
-            timecents_seconds(generator_value(&zone, 33).unwrap_or(-12_000))?,
-            timecents_seconds(generator_value(&zone, 34).unwrap_or(-12_000))?,
-            timecents_seconds(generator_value(&zone, 35).unwrap_or(-12_000))?,
-            timecents_seconds(generator_value(&zone, 36).unwrap_or(-12_000))?,
+            timecents_seconds(
+                33,
+                generator_value(&zone, 33).unwrap_or(-12_000),
+                multi_zone_engine,
+            )?,
+            timecents_seconds(
+                34,
+                generator_value(&zone, 34).unwrap_or(-12_000),
+                multi_zone_engine,
+            )?,
+            timecents_seconds(
+                35,
+                generator_value(&zone, 35).unwrap_or(-12_000),
+                multi_zone_engine,
+            )?,
+            timecents_seconds(
+                36,
+                generator_value(&zone, 36).unwrap_or(-12_000),
+                multi_zone_engine,
+            )?,
             f64::from(sustain_cb),
         ];
-        let release = timecents_seconds(generator_value(&zone, 38).unwrap_or(-12_000))?;
+        let release = timecents_seconds(
+            38,
+            generator_value(&zone, 38).unwrap_or(-12_000),
+            multi_zone_engine,
+        )?;
+        let keynum_to_hold = generator_value(&zone, 39).unwrap_or(0);
+        let keynum_to_decay = generator_value(&zone, 40).unwrap_or(0);
+        for (operator, value) in [(39, keynum_to_hold), (40, keynum_to_decay)] {
+            if !(-1200..=1200).contains(&value) {
+                return Err(format!(
+                    "Volume Envelope Generator {operator} value {value} is outside -1200..=1200 timecents/key"
+                ));
+            }
+        }
         let envelope = [
             envelope[0],
             envelope[1],
@@ -891,6 +929,16 @@ impl LoadedIr {
             loop_range: effective_loop_range.unwrap_or([0, 0]),
             envelope_enabled,
             envelope,
+            keynum_to_hold_timecents_per_key: if multi_zone_engine {
+                keynum_to_hold as i16
+            } else {
+                0
+            },
+            keynum_to_decay_timecents_per_key: if multi_zone_engine {
+                keynum_to_decay as i16
+            } else {
+                0
+            },
             stereo_pair,
         }];
         let embedded_pcm = sample_pcm.clone();
@@ -1300,7 +1348,7 @@ fn make_plan(
         sample_sha256: &loaded.sample.sha256,
         instrument_document_sha256: &loaded.instruments_document_sha256,
         playback_engine_version: if loaded.multi_zone_engine {
-            "sf4-multizone-engine-1"
+            MULTI_ZONE_ENGINE_VERSION
         } else {
             ENGINE_VERSION
         },
@@ -1309,7 +1357,7 @@ fn make_plan(
         rustc_version,
         target,
         approximation_mode: if loaded.multi_zone_engine {
-            "sf4-multizone-engine-1-explicit-approximation"
+            "sf4-multizone-engine-2-explicit-approximation"
         } else {
             "sf4-zone-engine-1-explicit-approximation"
         },
@@ -1325,7 +1373,8 @@ fn make_plan(
         );
         let pcm_hash = hash_bytes(&loaded.embedded_pcm);
         build_identity = hash_bytes(
-            format!("sf4-multizone-engine-1:{build_identity}:{zone_hash}:{pcm_hash}").as_bytes(),
+            format!("{MULTI_ZONE_ENGINE_VERSION}:{build_identity}:{zone_hash}:{pcm_hash}")
+                .as_bytes(),
         );
     }
     let plugin_id = format!("org.functone.sf2.{}", &build_identity[..47]);
@@ -1374,17 +1423,30 @@ fn make_plan(
     let supported_generators = generator_ids
         .iter()
         .copied()
-        .filter(|operator| supported_generator(*operator))
+        .filter(|operator| supported_generator(*operator, loaded.multi_zone_engine))
         .collect::<Vec<_>>();
     let unsupported_generators = generator_ids
         .iter()
         .copied()
-        .filter(|operator| !supported_generator(*operator))
+        .filter(|operator| !supported_generator(*operator, loaded.multi_zone_engine))
         .collect::<Vec<_>>();
     let max_simultaneous_layers = max_simultaneous_layers(&loaded.runtime_zones);
     if max_simultaneous_layers > MAX_SIMULTANEOUS_LAYERS {
         return Err(format!(
             "selection can trigger {max_simultaneous_layers} simultaneous layers; supported maximum is {MAX_SIMULTANEOUS_LAYERS}"
+        ));
+    }
+    let estimated_descriptor_bytes = (loaded.runtime_zones.len() as u64)
+        .checked_mul(ESTIMATED_ZONE_DESCRIPTOR_BYTES)
+        .ok_or("Zone descriptor estimate overflow")?;
+    let estimated_guest_memory_bytes = pcm_bytes
+        .checked_add(estimated_descriptor_bytes)
+        .and_then(|bytes| bytes.checked_add(256 * 1024))
+        .ok_or("Guest Memory estimate overflow")?;
+    if estimated_guest_memory_bytes > MAX_GUEST_MEMORY_BYTES {
+        return Err(format!(
+            "estimated Guest Memory {} exceeds Host limit {}",
+            estimated_guest_memory_bytes, MAX_GUEST_MEMORY_BYTES
         ));
     }
     Ok(CompilePlan {
@@ -1438,6 +1500,8 @@ fn make_plan(
             "none".into()
         },
         max_simultaneous_layers,
+        estimated_descriptor_bytes,
+        estimated_guest_memory_bytes,
         all_zones: loaded.all_zones,
         zone_ranges: loaded
             .runtime_zones
@@ -1458,6 +1522,8 @@ fn make_plan(
                 .into(),
                 envelope_enabled: zone.envelope_enabled,
                 envelope: zone.envelope,
+                keynum_to_hold_timecents_per_key: zone.keynum_to_hold_timecents_per_key,
+                keynum_to_decay_timecents_per_key: zone.keynum_to_decay_timecents_per_key,
                 effective_frames: zone.effective_end - zone.effective_start,
             })
             .collect(),
@@ -1635,7 +1701,7 @@ fn build_bundle(
         sample_index: loaded.sample.sample_index,
         sample_sha256: loaded.sample.sha256.clone(),
         playback_engine_version: if loaded.multi_zone_engine {
-            "sf4-multizone-engine-1"
+            MULTI_ZONE_ENGINE_VERSION
         } else {
             ENGINE_VERSION
         }
@@ -1644,7 +1710,7 @@ fn build_bundle(
         target: "wasm32-unknown-unknown".into(),
         rustc_version: rustc_version.to_owned(),
         approximation_mode: if loaded.multi_zone_engine {
-            "sf4-multizone-engine-1-explicit-approximation"
+            "sf4-multizone-engine-2-explicit-approximation"
         } else {
             "sf4-zone-engine-1-explicit-approximation"
         }
@@ -1680,7 +1746,7 @@ fn write_guest_data(loaded: &LoadedIr, source_dir: &Path) -> Result<(), String> 
             .iter()
             .map(|zone| {
                 format!(
-                    "crate::ZoneDescriptor {{ pcm_offset_bytes: {}, pcm_bits: {}, sample_rate: {}, sample_frames: {}, effective_start: {}, effective_end: {}, root_key: {}, scale_tuning: {:.17}, tuning_cents: {:.17}, attenuation: {:.17}, key_range: [{}, {}], velocity_range: [{}, {}], sample_mode: {}, loop_range: [{}, {}], envelope_enabled: {}, envelope: [{:.17}, {:.17}, {:.17}, {:.17}, {:.17}, {:.17}] }}",
+                    "crate::ZoneDescriptor {{ pcm_offset_bytes: {}, pcm_bits: {}, sample_rate: {}, sample_frames: {}, effective_start: {}, effective_end: {}, root_key: {}, scale_tuning: {:.17}, tuning_cents: {:.17}, attenuation: {:.17}, key_range: [{}, {}], velocity_range: [{}, {}], sample_mode: {}, loop_range: [{}, {}], envelope_enabled: {}, envelope: [{:.17}, {:.17}, {:.17}, {:.17}, {:.17}, {:.17}], keynum_to_hold_timecents_per_key: {}, keynum_to_decay_timecents_per_key: {} }}",
                     zone.pcm_offset_bytes,
                     zone.pcm_bits,
                     zone.sample_rate,
@@ -1705,6 +1771,8 @@ fn write_guest_data(loaded: &LoadedIr, source_dir: &Path) -> Result<(), String> 
                     zone.envelope[3],
                     zone.envelope[4],
                     zone.envelope[5],
+                    zone.keynum_to_hold_timecents_per_key,
+                    zone.keynum_to_decay_timecents_per_key,
                 )
             })
             .collect::<Vec<_>>()
@@ -2048,24 +2116,44 @@ fn generator_sample_mode(zone: &IrZone) -> Option<u16> {
     generator_substitution(zone, 54).and_then(|value| u16::try_from(value).ok())
 }
 
-fn supported_generator(operator: u16) -> bool {
+fn supported_generator(operator: u16, multi_zone_engine: bool) -> bool {
     matches!(
         operator,
         0..=4 | 12 | 33..=38 | 41 | 43 | 44 | 45 | 48 | 50 | 51 | 52 | 53 | 54 | 56 | 58
-    )
+    ) || (multi_zone_engine && matches!(operator, 39 | 40))
 }
 
-fn timecents_seconds(value: i32) -> Result<f64, String> {
-    if !(-12_000..=5_000).contains(&value) {
+fn timecents_seconds(operator: u16, value: i32, exact_endpoint: bool) -> Result<f64, String> {
+    let max = match operator {
+        33 | 35 => 5_000,
+        34 | 36 | 38 => 8_000,
+        _ => {
+            return Err(format!(
+                "Generator {operator} is not a Volume Envelope time"
+            ))
+        }
+    };
+    if value == i16::MIN as i32 && matches!(operator, 33..=35) {
+        return Ok(0.0);
+    }
+    if !(-12_000..=max).contains(&value) {
         return Err(format!(
-            "Volume Envelope timecents value {value} is outside supported bounds"
+            "Volume Envelope Generator {operator} timecents value {value} is outside -12000..={max}"
         ));
     }
     let seconds = 2.0_f64.powf(f64::from(value) / 1200.0);
-    if !seconds.is_finite() || seconds > 120.0 {
-        return Err("Volume Envelope stage exceeds the 120-second compiler limit".into());
+    if !seconds.is_finite() {
+        return Err(format!(
+            "Volume Envelope Generator {operator} time is non-finite"
+        ));
     }
-    Ok(if value <= -12_000 { 0.0 } else { seconds })
+    // Engine 1 historically collapsed the legal <1 ms endpoint to zero.
+    // Engine 2 uses the specified exponential time conversion.
+    Ok(if value == -12_000 && !exact_endpoint {
+        0.0
+    } else {
+        seconds
+    })
 }
 
 fn guest_source_hash() -> Result<String, String> {
@@ -2291,6 +2379,192 @@ mod tests {
         )
         .map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    #[test]
+    fn envelope_timecents_use_generator_specific_sf2_ranges_without_long_buffers() {
+        for value in [5168, 5186, 5573, 5784, 5830, 6001, 6386, 6590, 6938, 7095] {
+            assert!(timecents_seconds(34, value, true).is_ok(), "attack {value}");
+            assert!(timecents_seconds(36, value, true).is_ok(), "decay {value}");
+            assert!(
+                timecents_seconds(38, value, true).is_ok(),
+                "release {value}"
+            );
+        }
+        assert!(timecents_seconds(33, 5000, true).is_ok());
+        assert!(timecents_seconds(35, 5000, true).is_ok());
+        assert!(timecents_seconds(33, 5001, true).is_err());
+        assert!(timecents_seconds(35, 5001, true).is_err());
+        let max_attack_seconds = timecents_seconds(34, 8000, true).unwrap();
+        assert!(max_attack_seconds.is_finite() && max_attack_seconds > 100.0);
+        assert!(timecents_seconds(34, 8001, true).is_err());
+        for operator in [33, 34, 35] {
+            assert_eq!(
+                timecents_seconds(operator, i16::MIN as i32, true).unwrap(),
+                0.0
+            );
+        }
+        assert!(timecents_seconds(36, i16::MIN as i32, true).is_err());
+        assert!(timecents_seconds(38, i16::MIN as i32, true).is_err());
+        assert_eq!(timecents_seconds(34, -12_000, false).unwrap(), 0.0);
+        assert_eq!(
+            timecents_seconds(34, -12_000, true).unwrap(),
+            2.0_f64.powf(-10.0)
+        );
+        assert!(timecents_seconds(39, 0, true).is_err());
+    }
+
+    #[test]
+    fn specification_range_timecents_are_loaded_from_a_synthetic_ir_fixture() {
+        let source = TempDir::new().unwrap();
+        synthetic_ir(source.path(), &[0, 100, -100]).unwrap();
+        let values = [
+            (34, 5168),
+            (34, 5186),
+            (36, 5573),
+            (34, 5784),
+            (36, 5830),
+            (38, 6001),
+            (34, 6386),
+            (38, 6590),
+            (36, 6938),
+            (34, 7095),
+        ];
+        for name in ["manifest.json", "instruments.json"] {
+            let path = source.path().join(name);
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let template = document["selections"][0]["zones"][0].clone();
+            document["selections"][0]["zones"] = serde_json::json!(values
+                .iter()
+                .enumerate()
+                .map(|(index, (operator, value))| {
+                    let mut zone = template.clone();
+                    zone["key_range"] = serde_json::json!([index, index]);
+                    zone["instrument_local_generators"] = serde_json::json!([{
+                        "operator": operator,
+                        "amount": {"kind": "signed", "value": value}
+                    }]);
+                    zone
+                })
+                .collect::<Vec<_>>());
+            fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+        }
+        let options = CompileOptions {
+            selection_index: None,
+            zone_index: None,
+            all_zones: true,
+            approximate: true,
+            ignore_loop: false,
+            downmix_stereo: false,
+        };
+        let report = plan(source.path(), &options).unwrap();
+        assert_eq!(report.zone_count, values.len());
+        assert_eq!(report.max_simultaneous_layers, 1);
+        assert!(report
+            .zone_ranges
+            .iter()
+            .all(|zone| zone.envelope.iter().all(|stage| stage.is_finite())));
+    }
+
+    #[test]
+    fn five_hundred_twelve_nonoverlapping_zones_plan_with_one_active_layer() {
+        let source = TempDir::new().unwrap();
+        synthetic_ir(source.path(), &[0, 100, -100]).unwrap();
+        for name in ["manifest.json", "instruments.json"] {
+            let path = source.path().join(name);
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let template = document["selections"][0]["zones"][0].clone();
+            let zones = (0..512_usize)
+                .map(|index| {
+                    let key = (index / 4) as u8;
+                    let velocity_group = (index % 4) as u8;
+                    let low = velocity_group * 32;
+                    let high = if velocity_group == 3 { 127 } else { low + 31 };
+                    let mut zone = template.clone();
+                    zone["key_range"] = serde_json::json!([key, key]);
+                    zone["velocity_range"] = serde_json::json!([low, high]);
+                    zone
+                })
+                .collect::<Vec<_>>();
+            document["selections"][0]["zones"] = serde_json::json!(zones);
+            fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+        }
+        let options = CompileOptions {
+            selection_index: None,
+            zone_index: None,
+            all_zones: true,
+            approximate: true,
+            ignore_loop: false,
+            downmix_stereo: false,
+        };
+        let plan_result = plan(source.path(), &options).unwrap();
+        assert_eq!(plan_result.zone_count, 512);
+        assert_eq!(plan_result.max_simultaneous_layers, 1);
+        assert_eq!(plan_result.embedded_unique_samples, 1);
+        assert_eq!(
+            plan_result.estimated_descriptor_bytes,
+            512 * ESTIMATED_ZONE_DESCRIPTOR_BYTES
+        );
+        assert!(plan_result.estimated_guest_memory_bytes < MAX_GUEST_MEMORY_BYTES);
+        let compiled = compile(
+            source.path(),
+            &source.path().join("512-zone-plugin"),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(compiled.plan.zone_count, 512);
+        assert!(compiled.module_bytes < MAX_MODULE_BYTES);
+        eprintln!(
+            "SF6.1 resource measurement: zones={}, descriptor_bytes={}, estimated_guest_memory_bytes={}, module_bytes={}",
+            compiled.plan.zone_count,
+            compiled.plan.estimated_descriptor_bytes,
+            compiled.plan.estimated_guest_memory_bytes,
+            compiled.module_bytes
+        );
+        if let Ok(host) = std::env::var("SF2_FUNCTONE_BIN") {
+            let wav = source.path().join("512-zone-plugin-test.wav");
+            let render = Command::new(host)
+                .args(["plugin", "test"])
+                .arg(&compiled.output)
+                .args([
+                    "--sample-rate",
+                    "48000",
+                    "--frames",
+                    "64",
+                    "--frequency",
+                    "440",
+                    "--velocity",
+                    "0.5",
+                    "--seed",
+                    "42",
+                    "-o",
+                ])
+                .arg(&wav)
+                .output()
+                .unwrap();
+            assert!(
+                render.status.success(),
+                "{}",
+                String::from_utf8_lossy(&render.stderr)
+            );
+            assert_eq!(fs::metadata(wav).unwrap().len(), 44 + 64 * 3);
+        }
+
+        let overlap = TempDir::new().unwrap();
+        synthetic_ir(overlap.path(), &[0, 100, -100]).unwrap();
+        for name in ["manifest.json", "instruments.json"] {
+            let path = overlap.path().join(name);
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let template = document["selections"][0]["zones"][0].clone();
+            document["selections"][0]["zones"] = serde_json::json!(vec![template; 9]);
+            fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+        }
+        assert!(plan(overlap.path(), &options)
+            .unwrap_err()
+            .contains("9 simultaneous layers"));
     }
 
     fn synthetic_stereo_ir(root: &Path, left: &[i16], right: &[i16], both_zone_records: bool) {

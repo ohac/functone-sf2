@@ -3,9 +3,10 @@
 Status: **In progress**.
 
 SF6 completed a bounded evaluation with two real SoundFonts and recorded
-significant production compatibility limits. It is not marked Complete:
-several requested GM melodic selections cannot currently pass Compile Plan,
-and listening coverage is incomplete for piano, EP and guitar.
+significant production compatibility limits. SF6.1 corrected the envelope
+range policy and raised descriptor/sample-count bounds; it did not complete
+the broader evaluation. SF6 remains In progress because listening coverage
+and some real-source end-to-end evidence are incomplete.
 
 ## Inputs and rights
 
@@ -43,15 +44,16 @@ uploaded to a public binary cache.
 ## Compatibility and resource findings
 
 See [SF6 Compatibility Matrix](SF6_COMPATIBILITY_MATRIX.md) for per-selection
-zone/sample counts, failures, module sizes, output hashes and level/spectral
-observations. Key blockers include:
+zone/sample counts, fresh Plan/compile/Host results, module sizes, output
+hashes and level/spectral observations. SF6.1 changes and measurements are in
+[SF6.1 Completion](SF6_1_COMPLETION.md). Remaining limits include:
 
-- Piano, EP, Jazz Guitar and Fingered Bass selections rejected because
-  resolved SF2 envelope timecents exceed the compiler's current `-12000..=5000`
-  bound. Some selections also exceed the existing 32-Zone limit.
-- MuseScore Ride's all-zone plan rejects its envelope release timecents.
-- These were not silently clamped, and `--approximate` does not authorize
-  changing envelope values.
+- MuseScore Acoustic Grand Piano exceeds the unchanged 16 MiB embedded PCM
+  cap (100,374,740 bytes). It is not thinned or silently downsampled.
+- The other 15 requested selections compiled and passed Host Plugin Test;
+  eight TimGM listening Projects also passed Validate and Render. This does
+  not provide full SF2 behavior or a reference comparison for every Program.
+- `--approximate` still does not authorize changing envelope values.
 - Unsupported Modulators remain outside the Guest's behavior. Host Fuel
   consumption is not exposed, so no Fuel-use value is reported.
 - A MuseScore snare all-zone compile took 11.30 s and 136,172 KiB peak RSS
@@ -68,17 +70,24 @@ Completed in the pinned Nix development environment:
   `plugin inspect`, `plugin test`, Catalog verify, Project Validate and Host
   render paths, including deterministic, Node, Stem and Exact Range checks
 - TiMidity++ reference render and level-matched signal analysis
+- SF6.1 generator-specific timecents tests and a synthetic 512-Zone compile;
+  Plugin-enabled Host Test passes for that Plugin
+- A fresh MuseScore Electric Piano Bundle and Host Project: Validate, full
+  Render, repeat hash, Exact Range, Node Output, and Stem PCM equality
+- Eight TimGM Project fixtures (piano range, EP single/chord, guitar
+  single/chord, two basses, ride swing): Validate, Render, deterministic
+  repeats and Exact Range prefix equality
 
-Before commit, run and record the final `cargo fmt --all --check`, strict
-Clippy, Guest WASM Release build, `nix flake check`, package build and
-`git diff --check` results. The generated audio and source SoundFonts are not
-test fixtures committed to Git.
+Final SF6.1 checks passed: `cargo fmt --all --check`, strict Clippy, Guest WASM
+Release build, `nix flake check`, Compiler Package evaluation/build, and
+`git diff --check`. The generated audio and source SoundFonts remain outside
+the repository.
 
 ## Remaining work
 
-SF6 is not complete because common melodic presets still fail current bounded
-compilation, and the listening set lacks piano low/mid/high, EP chord, jazz
-guitar chord and dedicated ride swing fixtures. Possible follow-up work should
-separately evaluate safe timecents policy and Zone selection/resource policy;
-it should not weaken existing limits merely to turn these cases green. Host
-Fuel instrumentation would be needed for an actual Fuel consumption report.
+SF6 remains In progress pending the user's listening evaluation and any
+resulting feedback. New audio is staged in `/tmp/sf6.1-listening/`; the prior
+`/tmp/sf6-listening/` directory was left untouched. MuseScore Piano remains
+over the embedded PCM cap, and complete Modulator/filter behavior is outside
+scope. Host Fuel instrumentation would be needed for an actual Fuel
+consumption report; no Fuel value is inferred.
