@@ -26,7 +26,7 @@ def record(fmt: str, *values: object) -> bytes:
     return struct.pack("<" + fmt, *values)
 
 
-def make_sf2(variant: bool = False) -> bytes:
+def make_sf2(variant: bool = False, multizone: bool = False) -> bytes:
     info = b"".join([
         chunk(b"ifil", record("HH", 2, 1)),
         chunk(b"isng", b"EMU8000\0"),
@@ -46,11 +46,28 @@ def make_sf2(variant: bool = False) -> bytes:
     pbag = record("HH", 0, 0) + record("HH", 1, 0)
     pmod = bytes(10)
     pgen = record("HH", 41, 0)
-    inst = record("20sH", name("Synthetic Ride Instrument"), 0) + record("20sH", name("EOI"), 1)
-    ibag = record("HH", 0, 0) + record("HH", 2, 0)
-    imod = bytes(10)
+    zone_count = 3 if multizone else 1
+    inst = record("20sH", name("Synthetic Ride Instrument"), 0) + record("20sH", name("EOI"), zone_count)
     key_range = 51 | (52 << 8)
-    igen = record("HH", 43, key_range) + record("HH", 53, 0)
+    if multizone:
+        zones = [
+            (51, 52, 1, 63),
+            (51, 52, 1, 127),
+            (51, 52, 64, 127),
+        ]
+        ibag = b"".join(record("HH", index * 3, 0) for index in range(len(zones) + 1))
+        generators = []
+        for key_lo, key_hi, velocity_lo, velocity_hi in zones:
+            generators.extend([
+                record("HH", 43, key_lo | (key_hi << 8)),
+                record("HH", 44, velocity_lo | (velocity_hi << 8)),
+                record("HH", 53, 0),
+            ])
+        igen = b"".join(generators)
+    else:
+        ibag = record("HH", 0, 0) + record("HH", 2, 0)
+        igen = record("HH", 43, key_range) + record("HH", 53, 0)
+    imod = bytes(10)
     shdr = b"".join([
         record("20sIIIIIBbHH", name("Synthetic Ride Sample"), 0, 16, 0, 16, 48000, 51, 0, 0, 1),
         record("20sIIIIIBbHH", name("EOS"), len(pcm), len(pcm), len(pcm), len(pcm), 48000, 0, 0, 0, 1),
@@ -65,11 +82,11 @@ def make_sf2(variant: bool = False) -> bytes:
 
 
 def main() -> int:
-    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--variant"):
-        print("usage: generate-synthetic-sf2.py OUTPUT.sf2 [--variant]", file=sys.stderr)
+    if len(sys.argv) < 2 or any(arg not in ("--variant", "--multizone") for arg in sys.argv[2:]):
+        print("usage: generate-synthetic-sf2.py OUTPUT.sf2 [--variant] [--multizone]", file=sys.stderr)
         return 2
     target = Path(sys.argv[1])
-    target.write_bytes(make_sf2("--variant" in sys.argv[2:]))
+    target.write_bytes(make_sf2("--variant" in sys.argv[2:], "--multizone" in sys.argv[2:]))
     return 0
 
 

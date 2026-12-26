@@ -2,9 +2,9 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use functone_plugin_api::{
-    ABI_VERSION_V1, CREATE_REQUEST_V1_BYTES, CreateRequestV1, DESTROY_REQUEST_V1_BYTES,
-    DestroyRequestV1, MAX_PROCESS_BLOCK_FRAMES, PROCESS_REQUEST_V1_BYTES, ProcessRequestV1,
-    StatusV1,
+    CreateRequestV1, DestroyRequestV1, ProcessRequestV1, StatusV1, ABI_VERSION_V1,
+    CREATE_REQUEST_V1_BYTES, DESTROY_REQUEST_V1_BYTES, MAX_PROCESS_BLOCK_FRAMES,
+    PROCESS_REQUEST_V1_BYTES,
 };
 use functone_plugin_sdk::quantize_q4_28;
 
@@ -22,14 +22,30 @@ static NEXT: AtomicU32 = AtomicU32::new(ALLOC_START);
 static DEPTH: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicU32 = AtomicU32::new(0);
 static HANDLE: AtomicU32 = AtomicU32::new(1);
-static PREVIOUS: [AtomicU32; ALLOCATION_COUNT] =
-    [const { AtomicU32::new(0) }; ALLOCATION_COUNT];
-static POINTER: [AtomicU32; ALLOCATION_COUNT] =
-    [const { AtomicU32::new(0) }; ALLOCATION_COUNT];
-static SIZE: [AtomicU32; ALLOCATION_COUNT] =
-    [const { AtomicU32::new(0) }; ALLOCATION_COUNT];
-static ALIGN: [AtomicU32; ALLOCATION_COUNT] =
-    [const { AtomicU32::new(0) }; ALLOCATION_COUNT];
+static PREVIOUS: [AtomicU32; ALLOCATION_COUNT] = [const { AtomicU32::new(0) }; ALLOCATION_COUNT];
+static POINTER: [AtomicU32; ALLOCATION_COUNT] = [const { AtomicU32::new(0) }; ALLOCATION_COUNT];
+static SIZE: [AtomicU32; ALLOCATION_COUNT] = [const { AtomicU32::new(0) }; ALLOCATION_COUNT];
+static ALIGN: [AtomicU32; ALLOCATION_COUNT] = [const { AtomicU32::new(0) }; ALLOCATION_COUNT];
+
+#[derive(Clone, Copy)]
+pub struct ZoneDescriptor {
+    pub pcm_offset_bytes: u32,
+    pub pcm_bits: u8,
+    pub sample_rate: u32,
+    pub sample_frames: u32,
+    pub effective_start: u32,
+    pub effective_end: u32,
+    pub root_key: u8,
+    pub scale_tuning: f64,
+    pub tuning_cents: f64,
+    pub attenuation: f64,
+    pub key_range: [u8; 2],
+    pub velocity_range: [u8; 2],
+    pub sample_mode: u16,
+    pub loop_range: [u32; 2],
+    pub envelope_enabled: bool,
+    pub envelope: [f64; 6],
+}
 
 #[allow(unsafe_code)] // ABI symbol export; the function body remains safe Rust.
 #[no_mangle]
@@ -160,7 +176,11 @@ pub extern "C" fn functone_process(ptr: u32, len: u32) -> u32 {
     {
         return StatusV1::InvalidBuffer as u32;
     }
-    let Some(increment) = playback_increment(request.context.frequency_hz, request.context.sample_rate)
+    if embedded::MULTI_ZONE {
+        return process_multizone(&request);
+    }
+    let Some(increment) =
+        playback_increment(request.context.frequency_hz, request.context.sample_rate)
     else {
         return StatusV1::InvalidRequest as u32;
     };
@@ -175,7 +195,11 @@ pub extern "C" fn functone_process(ptr: u32, len: u32) -> u32 {
         && velocity_note <= i16::from(embedded::VELOCITY_RANGE[1])
         && key_note >= i16::from(embedded::KEY_RANGE[0])
         && key_note <= i16::from(embedded::KEY_RANGE[1]);
-    let gain = if in_zone { velocity * embedded::ATTENUATION } else { 0.0 };
+    let gain = if in_zone {
+        velocity * embedded::ATTENUATION
+    } else {
+        0.0
+    };
     for frame in 0..request.frame_count {
         let absolute = u128::from(request.start_frame) + u128::from(frame);
         if absolute > u128::from(u64::MAX) {
@@ -217,8 +241,8 @@ pub extern "C" fn functone_process(ptr: u32, len: u32) -> u32 {
             let fraction = position as u32;
             let a = i128::from(read_pcm(index as usize));
             let b = i128::from(read_pcm(next as usize));
-            let numerator = a * (i128::from(u32::MAX) + 1 - i128::from(fraction))
-                + b * i128::from(fraction);
+            let numerator =
+                a * (i128::from(u32::MAX) + 1 - i128::from(fraction)) + b * i128::from(fraction);
             let interpolated = divide_ties_even(numerator, 1_i128 << 32);
             let linear = (interpolated as f64) / 268_435_456.0 * gain * env;
             match quantize_q4_28(linear) {
@@ -231,6 +255,197 @@ pub extern "C" fn functone_process(ptr: u32, len: u32) -> u32 {
         }
     }
     StatusV1::Ok as u32
+}
+
+fn process_multizone(request: &ProcessRequestV1) -> u32 {
+    if embedded::ZONES.is_empty() || embedded::ZONES.len() > 32 {
+        return StatusV1::PluginError as u32;
+    }
+    let Some(key) = midi_key_from_frequency(request.context.frequency_hz) else {
+        return StatusV1::InvalidRequest as u32;
+    };
+    let velocity = midi_velocity(request.context.velocity);
+    for frame in 0..request.frame_count {
+        let Some(absolute) = request.start_frame.checked_add(u64::from(frame)) else {
+            return StatusV1::InvalidRequest as u32;
+        };
+        let mut sum_q60 = 0_i128;
+        for zone in embedded::ZONES {
+            if !zone_matches(zone, key, velocity) {
+                continue;
+            }
+            if zone.effective_start >= zone.effective_end
+                || zone.effective_end > zone.sample_frames
+                || !matches!(zone.pcm_bits, 16 | 24)
+                || !matches!(zone.sample_mode, 0 | 1 | 3)
+                || !zone.attenuation.is_finite()
+                || zone.attenuation < 0.0
+            {
+                return StatusV1::PluginError as u32;
+            }
+            let Some(increment) = playback_increment_for(
+                request.context.frequency_hz,
+                request.context.sample_rate,
+                zone.root_key,
+                zone.scale_tuning,
+                zone.tuning_cents,
+                zone.sample_rate,
+            ) else {
+                return StatusV1::InvalidRequest as u32;
+            };
+            let effective_frames = zone.effective_end - zone.effective_start;
+            let Some(position) = playback_position(
+                u128::from(absolute),
+                request.context.gate_frames,
+                increment,
+                zone.sample_mode,
+                zone.loop_range,
+            ) else {
+                continue;
+            };
+            let local_index = position >> 32;
+            if local_index >= u128::from(effective_frames) {
+                continue;
+            }
+            let index = local_index as u64;
+            let next = next_sample_index(
+                index,
+                absolute,
+                request.context.gate_frames,
+                zone.sample_mode,
+                zone.loop_range,
+                effective_frames,
+            );
+            let Some(a) = read_zone_pcm(zone, index as u32) else {
+                return StatusV1::InvalidBuffer as u32;
+            };
+            let Some(b) = read_zone_pcm(zone, next as u32) else {
+                return StatusV1::InvalidBuffer as u32;
+            };
+            let fraction = f64::from(position as u32) / 4_294_967_296.0;
+            let interpolated_q28 = f64::from(a) * (1.0 - fraction) + f64::from(b) * fraction;
+            let envelope = if zone.envelope_enabled {
+                envelope_gain(
+                    absolute,
+                    request.context.gate_frames,
+                    request.context.sample_rate,
+                    zone.envelope,
+                )
+            } else {
+                1.0
+            };
+            let Some(contribution) = q60_layer_contribution(
+                interpolated_q28,
+                request.context.velocity * zone.attenuation * envelope,
+            ) else {
+                return StatusV1::PluginError as u32;
+            };
+            let Some(sum) = sum_q60.checked_add(contribution) else {
+                return StatusV1::PluginError as u32;
+            };
+            sum_q60 = sum;
+        }
+        let sample = finish_layer_mix_q28(sum_q60);
+        if !write_i32(request.output_ptr + frame * 4, sample) {
+            return StatusV1::InvalidBuffer as u32;
+        }
+    }
+    StatusV1::Ok as u32
+}
+
+fn midi_key_from_frequency(frequency_hz: f64) -> Option<i16> {
+    if !frequency_hz.is_finite() || frequency_hz <= 0.0 {
+        return None;
+    }
+    let key = 69.0 + 12.0 * (frequency_hz / 440.0).log2();
+    if !key.is_finite() || !(-0.5..=127.5).contains(&key) {
+        return None;
+    }
+    Some(key.round_ties_even() as i16)
+}
+
+fn midi_velocity(velocity: f64) -> i16 {
+    (velocity * 127.0).round_ties_even() as i16
+}
+
+fn zone_matches(zone: &ZoneDescriptor, key: i16, velocity: i16) -> bool {
+    key >= i16::from(zone.key_range[0])
+        && key <= i16::from(zone.key_range[1])
+        && velocity >= i16::from(zone.velocity_range[0])
+        && velocity <= i16::from(zone.velocity_range[1])
+}
+
+fn q60_layer_contribution(sample_q28: f64, gain: f64) -> Option<i128> {
+    let scaled = sample_q28 * gain * 4_294_967_296.0;
+    if !scaled.is_finite() || scaled.abs() > i128::MAX as f64 {
+        return None;
+    }
+    Some(scaled.round_ties_even() as i128)
+}
+
+fn finish_layer_mix_q28(sum_q60: i128) -> i32 {
+    divide_ties_even(sum_q60, 1_i128 << 32).clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
+}
+
+fn read_zone_pcm(zone: &ZoneDescriptor, local_frame: u32) -> Option<i32> {
+    let absolute_frame = zone.effective_start.checked_add(local_frame)?;
+    if absolute_frame >= zone.effective_end {
+        return None;
+    }
+    let bytes_per_frame = u32::from(zone.pcm_bits / 8);
+    let at = zone
+        .pcm_offset_bytes
+        .checked_add(absolute_frame.checked_mul(bytes_per_frame)?)? as usize;
+    let bytes = usize::try_from(bytes_per_frame).ok()?;
+    if at.checked_add(bytes)? > embedded::PCM.len() {
+        return None;
+    }
+    if zone.pcm_bits == 16 {
+        let raw = i16::from_le_bytes([embedded::PCM[at], embedded::PCM[at + 1]]);
+        Some(i32::from(raw) << 13)
+    } else {
+        let sign = if embedded::PCM[at + 2] & 0x80 == 0 {
+            0
+        } else {
+            0xff
+        };
+        let raw = i32::from_le_bytes([
+            embedded::PCM[at],
+            embedded::PCM[at + 1],
+            embedded::PCM[at + 2],
+            sign,
+        ]);
+        Some(raw << 5)
+    }
+}
+
+fn playback_increment_for(
+    frequency_hz: f64,
+    output_rate: u32,
+    root_key: u8,
+    scale_tuning: f64,
+    tuning_cents: f64,
+    sample_rate: u32,
+) -> Option<u64> {
+    if !frequency_hz.is_finite()
+        || frequency_hz <= 0.0
+        || output_rate == 0
+        || sample_rate == 0
+        || !scale_tuning.is_finite()
+        || !tuning_cents.is_finite()
+    {
+        return None;
+    }
+    let root_frequency = 440.0 * 2.0_f64.powf((f64::from(root_key) - 69.0) / 12.0);
+    let semitones = 12.0 * (frequency_hz / root_frequency).log2();
+    let scale = 2.0_f64.powf(semitones * scale_tuning / 1200.0);
+    let tuning = 2.0_f64.powf(tuning_cents / 1200.0);
+    let ratio = f64::from(sample_rate) / f64::from(output_rate) * scale * tuning;
+    let fixed = (ratio * 4_294_967_296.0).round_ties_even();
+    if !fixed.is_finite() || fixed < 1.0 || fixed > u64::MAX as f64 {
+        return None;
+    }
+    Some(fixed as u64)
 }
 
 fn playback_position(
@@ -263,9 +478,8 @@ fn playback_position(
     } else {
         gate_position
     };
-    release_start.checked_add(
-        (absolute - u128::from(gate_frames)).checked_mul(u128::from(increment))?,
-    )
+    release_start
+        .checked_add((absolute - u128::from(gate_frames)).checked_mul(u128::from(increment))?)
 }
 
 fn next_sample_index(
@@ -280,10 +494,8 @@ fn next_sample_index(
     if mode != 0 {
         let loop_start = u64::from(loop_range[0]);
         let loop_end = u64::from(loop_range[1]);
-        if next >= loop_end {
-            if mode == 1 || frame < gate_frames {
-                return loop_start;
-            }
+        if next >= loop_end && (mode == 1 || frame < gate_frames) {
+            return loop_start;
         }
     }
     next.min(u64::from(pcm_frames).saturating_sub(1))
@@ -301,8 +513,7 @@ fn envelope_gain(frame: u64, gate_frames: u64, sample_rate: u32, envelope: [f64;
         } else if time < delay + attack + hold {
             1.0
         } else if decay > 0.0 && time < delay + attack + hold + decay {
-            1.0 - (1.0 - sustain)
-                * ((time - delay - attack - hold) / decay).clamp(0.0, 1.0)
+            1.0 - (1.0 - sustain) * ((time - delay - attack - hold) / decay).clamp(0.0, 1.0)
         } else {
             sustain
         }
@@ -422,7 +633,31 @@ fn write_i32(ptr: u32, value: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{envelope_gain, next_sample_index, playback_position};
+    use super::{
+        envelope_gain, finish_layer_mix_q28, midi_key_from_frequency, midi_velocity,
+        next_sample_index, playback_position, q60_layer_contribution, zone_matches, ZoneDescriptor,
+    };
+
+    fn zone(key_range: [u8; 2], velocity_range: [u8; 2]) -> ZoneDescriptor {
+        ZoneDescriptor {
+            pcm_offset_bytes: 0,
+            pcm_bits: 16,
+            sample_rate: 48_000,
+            sample_frames: 1,
+            effective_start: 0,
+            effective_end: 1,
+            root_key: 69,
+            scale_tuning: 100.0,
+            tuning_cents: 0.0,
+            attenuation: 1.0,
+            key_range,
+            velocity_range,
+            sample_mode: 0,
+            loop_range: [0, 0],
+            envelope_enabled: false,
+            envelope: [0.0; 6],
+        }
+    }
 
     #[test]
     fn continuous_loop_wraps_without_block_state() {
@@ -451,5 +686,55 @@ mod tests {
         assert!((envelope_gain(4, 4, 1, settings) - 0.1).abs() < 1e-12);
         assert!((envelope_gain(5, 4, 1, settings) - 0.05).abs() < 1e-12);
         assert_eq!(envelope_gain(6, 4, 1, settings), 0.0);
+    }
+
+    #[test]
+    fn key_and_velocity_range_selection_is_inclusive_and_supports_overlap() {
+        let low = zone([0, 63], [1, 63]);
+        let high = zone([64, 127], [64, 127]);
+        let overlap = zone([60, 70], [60, 70]);
+        let midi_full = zone([0, 127], [0, 127]);
+        assert!(zone_matches(&midi_full, 0, 0));
+        assert!(zone_matches(&low, 0, 1));
+        assert!(zone_matches(&low, 63, 63));
+        assert!(!zone_matches(&low, 64, 63));
+        assert!(!zone_matches(&low, 63, 64));
+        assert!(zone_matches(&high, 64, 64));
+        assert!(zone_matches(&overlap, 60, 60));
+        assert!(zone_matches(&overlap, 69, 69));
+        assert!(zone_matches(&overlap, 70, 70));
+        assert!(!zone_matches(&overlap, 71, 70));
+        assert!(!zone_matches(&overlap, 70, 71));
+        assert_eq!(midi_velocity(0.0), 0);
+        assert_eq!(midi_velocity(1.0 / 127.0), 1);
+        assert_eq!(midi_velocity(63.0 / 127.0), 63);
+        assert_eq!(midi_velocity(0.5), 64);
+        assert_eq!(midi_velocity(126.0 / 127.0), 126);
+        assert_eq!(midi_velocity(1.0), 127);
+    }
+
+    #[test]
+    fn frequency_to_midi_key_handles_boundary_keys_and_equal_temperament() {
+        for key in [0_i16, 1, 60, 69, 126, 127] {
+            let frequency = 440.0 * 2.0_f64.powf((f64::from(key) - 69.0) / 12.0);
+            assert_eq!(midi_key_from_frequency(frequency), Some(key));
+        }
+        assert_eq!(midi_key_from_frequency(0.0), None);
+        assert_eq!(midi_key_from_frequency(f64::NAN), None);
+    }
+
+    #[test]
+    fn layer_mix_cancels_and_saturates_only_at_the_final_q4_28_stage() {
+        let positive = q60_layer_contribution(1_000_000.0, 1.0).unwrap();
+        let negative = q60_layer_contribution(-1_000_000.0, 1.0).unwrap();
+        assert_eq!(finish_layer_mix_q28(positive + negative), 0);
+        let over = q60_layer_contribution(f64::from(i32::MAX), 1.0).unwrap();
+        assert_eq!(finish_layer_mix_q28(over + over), i32::MAX);
+        let under = q60_layer_contribution(f64::from(i32::MIN), 1.0).unwrap();
+        assert_eq!(finish_layer_mix_q28(under + under), i32::MIN);
+        assert_eq!(finish_layer_mix_q28(1_i128 << 31), 0);
+        assert_eq!(finish_layer_mix_q28(3_i128 << 31), 2);
+        assert_eq!(finish_layer_mix_q28(-(1_i128 << 31)), 0);
+        assert_eq!(finish_layer_mix_q28(-(3_i128 << 31)), -2);
     }
 }

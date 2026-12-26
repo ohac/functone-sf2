@@ -17,6 +17,9 @@ const MAX_TOTAL_SAMPLE_WAV_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_EMBEDDED_PCM_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MODULE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_GUEST_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ZONE_COUNT: usize = 32;
+const MAX_UNIQUE_SAMPLE_COUNT: usize = 32;
+const MAX_SIMULTANEOUS_LAYERS: usize = 8;
 const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -59,11 +62,24 @@ pub struct CompilePlan {
     pub loop_modes: Vec<String>,
     pub embedded_unique_samples: usize,
     pub max_simultaneous_layers: usize,
+    pub all_zones: bool,
+    pub zone_ranges: Vec<ZoneRangePlan>,
     pub max_process_block_frames: u32,
     pub max_embedded_pcm_bytes: u64,
     pub max_module_bytes: u64,
     pub max_guest_memory_bytes: u64,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ZoneRangePlan {
+    pub zone_index: usize,
+    pub sample_index: usize,
+    pub key_range: [u8; 2],
+    pub velocity_range: [u8; 2],
+    pub loop_mode: String,
+    pub envelope_enabled: bool,
+    pub effective_frames: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -296,6 +312,9 @@ struct Provenance {
     manifest_sha256: String,
     selection_index: usize,
     zone_index: usize,
+    all_zones: bool,
+    zone_count: usize,
+    unique_sample_count: usize,
     selection_kind: String,
     selection_name: String,
     selection_bank: u16,
@@ -332,16 +351,91 @@ struct LoadedIr {
     envelope_enabled: bool,
     ignored_features: Vec<String>,
     warnings: Vec<String>,
+    runtime_zones: Vec<RuntimeZone>,
+    embedded_pcm: Vec<u8>,
+    all_zones: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct RuntimeZone {
+    sample_index: usize,
+    pcm_offset_bytes: u32,
+    pcm_bits: u8,
+    sample_rate: u32,
+    sample_frames: u32,
+    effective_start: u32,
+    effective_end: u32,
+    root_key: u8,
+    scale_tuning: f64,
+    tuning_cents: f64,
+    attenuation: f64,
+    key_range: [u8; 2],
+    velocity_range: [u8; 2],
+    sample_mode: u16,
+    loop_range: [u32; 2],
+    envelope_enabled: bool,
+    envelope: [f64; 6],
 }
 
 impl LoadedIr {
     fn load(root: &Path, options: &CompileOptions) -> Result<Self, String> {
         if options.all_zones {
-            return Err(
-                "--all-zones is not implemented in this build; select one Zone with --zone-index"
-                    .into(),
-            );
+            if options.zone_index.is_some() {
+                return Err("--all-zones conflicts with --zone-index".into());
+            }
+            let mut first_options = options.clone();
+            first_options.all_zones = false;
+            first_options.zone_index = Some(0);
+            let mut loaded = Self::load_one(root, &first_options, true)?;
+            let count = loaded.selection.zones.len();
+            if count == 0 || count > MAX_ZONE_COUNT {
+                return Err(format!(
+                    "selection has {count} Zones; supported maximum is {MAX_ZONE_COUNT}"
+                ));
+            }
+            let mut sample_storage = Vec::new();
+            let mut sample_offsets =
+                std::collections::BTreeMap::<usize, (u32, IrSampleFile)>::new();
+            let mut runtime_zones = Vec::with_capacity(count);
+            let mut ignored_features = loaded
+                .ignored_features
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            append_runtime_zone(
+                root,
+                &loaded,
+                &mut sample_storage,
+                &mut sample_offsets,
+                &mut runtime_zones,
+            )?;
+            for index in 1..count {
+                let mut zone_options = first_options.clone();
+                zone_options.zone_index = Some(index);
+                let zone = Self::load_one(root, &zone_options, false)?;
+                ignored_features.extend(zone.ignored_features.iter().cloned());
+                append_runtime_zone(
+                    root,
+                    &zone,
+                    &mut sample_storage,
+                    &mut sample_offsets,
+                    &mut runtime_zones,
+                )?;
+            }
+            loaded.runtime_zones = runtime_zones;
+            loaded.embedded_pcm = sample_storage;
+            loaded.ignored_features = ignored_features.into_iter().collect();
+            loaded.all_zones = true;
+            return Ok(loaded);
         }
+        Self::load_one(root, options, true)
+    }
+
+    fn load_one(
+        root: &Path,
+        options: &CompileOptions,
+        validate_all_sample_payloads: bool,
+    ) -> Result<Self, String> {
         if options.downmix_stereo {
             return Err(
                 "--downmix-stereo is not implemented; linked/Stereo Zones are rejected".into(),
@@ -473,7 +567,9 @@ impl LoadedIr {
             if total_wav_bytes > MAX_TOTAL_SAMPLE_WAV_BYTES {
                 return Err("IR Sample files exceed the 512 MiB validation limit".into());
             }
-            if hash_file(&sample_path)? != sample.sha256 {
+            if (validate_all_sample_payloads || sample.sample_index == zone.sample_index)
+                && hash_file(&sample_path)? != sample.sha256
+            {
                 return Err(format!(
                     "IR Sample {} SHA-256 mismatch",
                     sample.sample_index
@@ -643,6 +739,27 @@ impl LoadedIr {
         ]);
         warnings.sort();
         warnings.dedup();
+        let effective_frames = zone.effective_sample_range[1] - zone.effective_sample_range[0];
+        let runtime_zones = vec![RuntimeZone {
+            sample_index: sample.sample_index,
+            pcm_offset_bytes: 0,
+            pcm_bits: sample.pcm_bits,
+            sample_rate: sample.sample_rate,
+            sample_frames: effective_frames,
+            effective_start: 0,
+            effective_end: effective_frames,
+            root_key,
+            scale_tuning,
+            tuning_cents,
+            attenuation,
+            key_range: zone.key_range,
+            velocity_range: zone.velocity_range,
+            sample_mode: if options.ignore_loop { 0 } else { mode },
+            loop_range: effective_loop_range.unwrap_or([0, 0]),
+            envelope_enabled,
+            envelope,
+        }];
+        let embedded_pcm = sample_pcm.clone();
         Ok(Self {
             manifest,
             selection_index,
@@ -663,8 +780,92 @@ impl LoadedIr {
             envelope_enabled,
             ignored_features: ignored_features.into_iter().collect(),
             warnings,
+            runtime_zones,
+            embedded_pcm,
+            all_zones: false,
         })
     }
+}
+
+fn append_runtime_zone(
+    root: &Path,
+    zone: &LoadedIr,
+    sample_storage: &mut Vec<u8>,
+    sample_offsets: &mut std::collections::BTreeMap<usize, (u32, IrSampleFile)>,
+    runtime_zones: &mut Vec<RuntimeZone>,
+) -> Result<(), String> {
+    let (offset, stored_sample) = if let Some(value) = sample_offsets.get(&zone.sample.sample_index)
+    {
+        if value.1.sha256 != zone.sample.sha256
+            || value.1.pcm_bits != zone.sample.pcm_bits
+            || value.1.sample_rate != zone.sample.sample_rate
+            || value.1.frames != zone.sample.frames
+            || value.1.source_range != zone.sample.source_range
+            || value.1.sample_type != zone.sample.sample_type
+            || value.1.linked_sample_index != zone.sample.linked_sample_index
+            || value.1.loop_range != zone.sample.loop_range
+        {
+            return Err("one Sample index resolved to inconsistent PCM metadata".into());
+        }
+        (value.0, value.1.clone())
+    } else {
+        if sample_offsets.len() >= MAX_UNIQUE_SAMPLE_COUNT {
+            return Err(format!(
+                "selection exceeds the {MAX_UNIQUE_SAMPLE_COUNT} unique Sample limit"
+            ));
+        }
+        let offset = u32::try_from(sample_storage.len())
+            .map_err(|_| "embedded Sample offset exceeds 32-bit Guest addressability")?;
+        let canonical_root = fs::canonicalize(root)
+            .map_err(|error| format!("cannot resolve IR while embedding PCM: {error}"))?;
+        let samples_dir = checked_ir_directory(&canonical_root, "samples")?;
+        let sample_path = checked_sample_path(&canonical_root, &samples_dir, &zone.sample.file)?;
+        if hash_file(&sample_path)? != zone.sample.sha256 {
+            return Err(format!(
+                "IR Sample {} changed before embedding",
+                zone.sample.sample_index
+            ));
+        }
+        let raw = read_sample_range(root, &zone.sample, 0, zone.sample.frames)?;
+        let new_total = (sample_storage.len() as u64)
+            .checked_add(raw.len() as u64)
+            .ok_or("embedded PCM byte count overflow")?;
+        if new_total > MAX_EMBEDDED_PCM_BYTES {
+            return Err("unique embedded PCM exceeds the 16 MiB per-Plugin limit".into());
+        }
+        sample_storage.extend_from_slice(&raw);
+        sample_offsets.insert(zone.sample.sample_index, (offset, zone.sample.clone()));
+        (offset, zone.sample.clone())
+    };
+    let effective_start = zone.zone.effective_sample_range[0]
+        .checked_sub(stored_sample.source_range[0])
+        .ok_or("effective Sample Start precedes shared PCM storage")?;
+    let effective_end = zone.zone.effective_sample_range[1]
+        .checked_sub(stored_sample.source_range[0])
+        .ok_or("effective Sample End precedes shared PCM storage")?;
+    if effective_start >= effective_end || effective_end > stored_sample.frames {
+        return Err("Zone effective range exceeds shared Sample storage".into());
+    }
+    runtime_zones.push(RuntimeZone {
+        sample_index: zone.sample.sample_index,
+        pcm_offset_bytes: offset,
+        pcm_bits: zone.sample.pcm_bits,
+        sample_rate: zone.sample.sample_rate,
+        sample_frames: zone.sample.frames,
+        effective_start,
+        effective_end,
+        root_key: zone.root_key,
+        scale_tuning: zone.scale_tuning,
+        tuning_cents: zone.tuning_cents,
+        attenuation: zone.attenuation,
+        key_range: zone.zone.key_range,
+        velocity_range: zone.zone.velocity_range,
+        sample_mode: zone.sample_mode,
+        loop_range: zone.effective_loop_range.unwrap_or([0, 0]),
+        envelope_enabled: zone.envelope_enabled,
+        envelope: zone.envelope,
+    });
+    Ok(())
 }
 
 pub fn plan(root: &Path, options: &CompileOptions) -> Result<CompilePlan, String> {
@@ -757,45 +958,76 @@ fn make_plan(
         zone_index: loaded.zone_index,
         sample_sha256: &loaded.sample.sha256,
         instrument_document_sha256: &loaded.instruments_document_sha256,
-        playback_engine_version: ENGINE_VERSION,
+        playback_engine_version: if loaded.all_zones {
+            "sf4-multizone-engine-1"
+        } else {
+            ENGINE_VERSION
+        },
         compiler_version: env!("CARGO_PKG_VERSION"),
         guest_source_sha256: &guest_source_sha256,
         rustc_version,
         target,
-        approximation_mode: "sf4-zone-engine-1-explicit-approximation",
+        approximation_mode: if loaded.all_zones {
+            "sf4-multizone-engine-1-explicit-approximation"
+        } else {
+            "sf4-zone-engine-1-explicit-approximation"
+        },
         ignore_loop: options.ignore_loop,
         abi_version: ABI_VERSION,
     };
     let bytes = serde_json::to_vec(&identity_input).map_err(|error| error.to_string())?;
-    let build_identity = hash_bytes(&bytes);
+    let mut build_identity = hash_bytes(&bytes);
+    if loaded.all_zones {
+        let zone_hash = hash_bytes(
+            &serde_json::to_vec(&loaded.runtime_zones).map_err(|error| error.to_string())?,
+        );
+        let pcm_hash = hash_bytes(&loaded.embedded_pcm);
+        build_identity = hash_bytes(
+            format!("sf4-multizone-engine-1:{build_identity}:{zone_hash}:{pcm_hash}").as_bytes(),
+        );
+    }
     let plugin_id = format!("org.functone.sf2.{}", &build_identity[..47]);
     if plugin_id.len() != 64 {
         return Err("generated Plugin ID is outside the ABI v1 identifier limit".into());
     }
-    let pcm_bytes = loaded.sample_pcm.len() as u64;
-    let supported_generators = loaded
-        .zone
-        .generator_resolution_inputs
+    let pcm_bytes = loaded.embedded_pcm.len() as u64;
+    let unique_sample_count = loaded
+        .runtime_zones
         .iter()
-        .filter(|item| supported_generator(item.operator))
-        .map(|item| item.operator)
+        .map(|zone| zone.sample_index)
         .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let unsupported_generators = loaded
-        .zone
-        .generator_resolution_inputs
+        .len();
+    let plan_zones = if loaded.all_zones {
+        loaded.selection.zones.iter().collect::<Vec<_>>()
+    } else {
+        vec![&loaded.zone]
+    };
+    let generator_ids = plan_zones
         .iter()
-        .filter(|item| !supported_generator(item.operator))
+        .flat_map(|zone| zone.generator_resolution_inputs.iter())
         .map(|item| item.operator)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+        .collect::<BTreeSet<_>>();
+    let supported_generators = generator_ids
+        .iter()
+        .copied()
+        .filter(|operator| supported_generator(*operator))
+        .collect::<Vec<_>>();
+    let unsupported_generators = generator_ids
+        .iter()
+        .copied()
+        .filter(|operator| !supported_generator(*operator))
+        .collect::<Vec<_>>();
+    let max_simultaneous_layers = max_simultaneous_layers(&loaded.runtime_zones);
+    if max_simultaneous_layers > MAX_SIMULTANEOUS_LAYERS {
+        return Err(format!(
+            "selection can trigger {max_simultaneous_layers} simultaneous layers; supported maximum is {MAX_SIMULTANEOUS_LAYERS}"
+        ));
+    }
     Ok(CompilePlan {
         ir_schema_version: IR_SCHEMA_VERSION,
         selection_index: loaded.selection_index,
         zone_index: loaded.zone_index,
-        zone_count: 1,
+        zone_count: loaded.runtime_zones.len(),
         available_zone_count: loaded.selection.zones.len(),
         selection_kind: loaded.selection.kind.clone(),
         selection_name: loaded.selection.name.clone(),
@@ -817,20 +1049,63 @@ fn make_plan(
         ignored_features: loaded.ignored_features.clone(),
         supported_generators,
         unsupported_generators,
-        loop_modes: vec![match loaded.sample_mode {
-            0 => "no_loop".into(),
-            1 => "continuous_loop".into(),
-            3 => "loop_until_release".into(),
-            _ => "invalid".into(),
-        }],
-        embedded_unique_samples: 1,
-        max_simultaneous_layers: 1,
+        loop_modes: loaded
+            .runtime_zones
+            .iter()
+            .map(|zone| match zone.sample_mode {
+                0 => "no_loop".into(),
+                1 => "continuous_loop".into(),
+                3 => "loop_until_release".into(),
+                _ => "invalid".into(),
+            })
+            .collect(),
+        embedded_unique_samples: unique_sample_count,
+        max_simultaneous_layers,
+        all_zones: loaded.all_zones,
+        zone_ranges: loaded
+            .runtime_zones
+            .iter()
+            .enumerate()
+            .map(|(zone_index, zone)| ZoneRangePlan {
+                zone_index,
+                sample_index: zone.sample_index,
+                key_range: zone.key_range,
+                velocity_range: zone.velocity_range,
+                loop_mode: match zone.sample_mode {
+                    0 => "no_loop",
+                    1 => "continuous_loop",
+                    3 => "loop_until_release",
+                    _ => "invalid",
+                }
+                .into(),
+                envelope_enabled: zone.envelope_enabled,
+                effective_frames: zone.effective_end - zone.effective_start,
+            })
+            .collect(),
         max_process_block_frames: 4096,
         max_embedded_pcm_bytes: MAX_EMBEDDED_PCM_BYTES,
         max_module_bytes: MAX_MODULE_BYTES,
         max_guest_memory_bytes: MAX_GUEST_MEMORY_BYTES,
         warnings: loaded.warnings.clone(),
     })
+}
+
+fn max_simultaneous_layers(zones: &[RuntimeZone]) -> usize {
+    (0_u16..=127)
+        .flat_map(|key| (0_u16..=127).map(move |velocity| (key, velocity)))
+        .map(|(key, velocity)| {
+            zones
+                .iter()
+                .filter(|zone| {
+                    key >= u16::from(zone.key_range[0])
+                        && key <= u16::from(zone.key_range[1])
+                        && velocity >= u16::from(zone.velocity_range[0])
+                        && velocity <= u16::from(zone.velocity_range[1])
+                })
+                .count()
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn build_bundle(
@@ -963,6 +1238,14 @@ fn build_bundle(
         manifest_sha256: manifest_sha256.clone(),
         selection_index: loaded.selection_index,
         zone_index: loaded.zone_index,
+        all_zones: loaded.all_zones,
+        zone_count: loaded.runtime_zones.len(),
+        unique_sample_count: loaded
+            .runtime_zones
+            .iter()
+            .map(|zone| zone.sample_index)
+            .collect::<BTreeSet<_>>()
+            .len(),
         selection_kind: loaded.selection.kind.clone(),
         selection_name: loaded.selection.name.clone(),
         selection_bank: loaded.selection.bank,
@@ -970,11 +1253,21 @@ fn build_bundle(
         selected_percussion_note: loaded.selected_percussion_note,
         sample_index: loaded.sample.sample_index,
         sample_sha256: loaded.sample.sha256.clone(),
-        playback_engine_version: ENGINE_VERSION.into(),
+        playback_engine_version: if loaded.all_zones {
+            "sf4-multizone-engine-1"
+        } else {
+            ENGINE_VERSION
+        }
+        .into(),
         abi_version: ABI_VERSION,
         target: "wasm32-unknown-unknown".into(),
         rustc_version: rustc_version.to_owned(),
-        approximation_mode: "sf4-zone-engine-1-explicit-approximation".into(),
+        approximation_mode: if loaded.all_zones {
+            "sf4-multizone-engine-1-explicit-approximation"
+        } else {
+            "sf4-zone-engine-1-explicit-approximation"
+        }
+        .into(),
         ignored_features: plan.ignored_features.clone(),
         note_duration_contract: "Host frames determine output extent. The Plugin cannot extend the Note or Project tail; bind frames to gate_frames plus a Release Envelope when the Sample should continue through release.".into(),
     };
@@ -994,9 +1287,52 @@ fn build_bundle(
 }
 
 fn write_guest_data(loaded: &LoadedIr, source_dir: &Path) -> Result<(), String> {
-    write_new(source_dir.join("sample.raw"), &loaded.sample_pcm)?;
+    let pcm = if loaded.all_zones {
+        &loaded.embedded_pcm
+    } else {
+        &loaded.sample_pcm
+    };
+    write_new(source_dir.join("sample.raw"), pcm)?;
+    let zones = if loaded.all_zones {
+        loaded
+            .runtime_zones
+            .iter()
+            .map(|zone| {
+                format!(
+                    "crate::ZoneDescriptor {{ pcm_offset_bytes: {}, pcm_bits: {}, sample_rate: {}, sample_frames: {}, effective_start: {}, effective_end: {}, root_key: {}, scale_tuning: {:.17}, tuning_cents: {:.17}, attenuation: {:.17}, key_range: [{}, {}], velocity_range: [{}, {}], sample_mode: {}, loop_range: [{}, {}], envelope_enabled: {}, envelope: [{:.17}, {:.17}, {:.17}, {:.17}, {:.17}, {:.17}] }}",
+                    zone.pcm_offset_bytes,
+                    zone.pcm_bits,
+                    zone.sample_rate,
+                    zone.sample_frames,
+                    zone.effective_start,
+                    zone.effective_end,
+                    zone.root_key,
+                    zone.scale_tuning,
+                    zone.tuning_cents,
+                    zone.attenuation,
+                    zone.key_range[0],
+                    zone.key_range[1],
+                    zone.velocity_range[0],
+                    zone.velocity_range[1],
+                    zone.sample_mode,
+                    zone.loop_range[0],
+                    zone.loop_range[1],
+                    zone.envelope_enabled,
+                    zone.envelope[0],
+                    zone.envelope[1],
+                    zone.envelope[2],
+                    zone.envelope[3],
+                    zone.envelope[4],
+                    zone.envelope[5],
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",\n")
+    } else {
+        String::new()
+    };
     let constants = format!(
-        "pub const PCM_BITS: u8 = {};\npub const PCM_SAMPLE_RATE: u32 = {};\npub const PCM_FRAMES: u32 = {};\npub const ROOT_KEY: f64 = {:.17};\npub const SCALE_TUNING: f64 = {:.17};\npub const TUNING_CENTS: f64 = {:.17};\npub const ATTENUATION: f64 = {:.17};\npub const VELOCITY_RANGE: [u8; 2] = [{}, {}];\npub const KEY_RANGE: [u8; 2] = [{}, {}];\npub const SAMPLE_MODE: u16 = {};\npub const LOOP_RANGE: [u32; 2] = [{}, {}];\npub const ENVELOPE_ENABLED: bool = {};\npub const ENVELOPE_SECONDS: [f64; 6] = [{:.17}, {:.17}, {:.17}, {:.17}, {:.17}, {:.17}];\npub static PCM: &[u8] = include_bytes!(\"sample.raw\");\n",
+        "pub const PCM_BITS: u8 = {};\npub const PCM_SAMPLE_RATE: u32 = {};\npub const PCM_FRAMES: u32 = {};\npub const ROOT_KEY: f64 = {:.17};\npub const SCALE_TUNING: f64 = {:.17};\npub const TUNING_CENTS: f64 = {:.17};\npub const ATTENUATION: f64 = {:.17};\npub const VELOCITY_RANGE: [u8; 2] = [{}, {}];\npub const KEY_RANGE: [u8; 2] = [{}, {}];\npub const SAMPLE_MODE: u16 = {};\npub const LOOP_RANGE: [u32; 2] = [{}, {}];\npub const ENVELOPE_ENABLED: bool = {};\npub const ENVELOPE_SECONDS: [f64; 6] = [{:.17}, {:.17}, {:.17}, {:.17}, {:.17}, {:.17}];\npub const MULTI_ZONE: bool = {};\npub static ZONES: &[crate::ZoneDescriptor] = &[{}];\npub static PCM: &[u8] = include_bytes!(\"sample.raw\");\n",
         loaded.sample.pcm_bits,
         loaded.sample.sample_rate,
         loaded.zone.effective_sample_range[1] - loaded.zone.effective_sample_range[0],
@@ -1018,6 +1354,8 @@ fn write_guest_data(loaded: &LoadedIr, source_dir: &Path) -> Result<(), String> 
         loaded.envelope[3],
         loaded.envelope[4],
         loaded.envelope[5],
+        loaded.all_zones,
+        zones,
     );
     write_new(source_dir.join("embedded.rs"), constants.as_bytes())
 }
@@ -1197,6 +1535,34 @@ fn checked_sample_path(root: &Path, samples_dir: &Path, relative: &str) -> Resul
         return Err("IR Sample resolves outside its samples directory".into());
     }
     Ok(canonical)
+}
+
+fn read_sample_range(
+    root: &Path,
+    sample: &IrSampleFile,
+    start: u32,
+    end: u32,
+) -> Result<Vec<u8>, String> {
+    if start >= end || end > sample.frames || !matches!(sample.pcm_bits, 16 | 24) {
+        return Err("requested Sample PCM range is invalid".into());
+    }
+    let samples_dir = checked_ir_directory(root, "samples")?;
+    let path = checked_sample_path(root, &samples_dir, &sample.file)?;
+    let bytes_per_frame = u64::from(sample.pcm_bits / 8);
+    let byte_start = u64::from(start)
+        .checked_mul(bytes_per_frame)
+        .and_then(|value| value.checked_add(44))
+        .ok_or("WAV Sample Start offset overflow")?;
+    let byte_len = u64::from(end - start)
+        .checked_mul(bytes_per_frame)
+        .ok_or("embedded PCM size overflow")?;
+    let mut file = File::open(path).map_err(|error| format!("cannot open Sample PCM: {error}"))?;
+    file.seek(SeekFrom::Start(byte_start))
+        .map_err(|error| format!("cannot seek Sample PCM: {error}"))?;
+    let mut bytes = vec![0; usize::try_from(byte_len).map_err(|_| "PCM range exceeds platform")?];
+    file.read_exact(&mut bytes)
+        .map_err(|error| format!("cannot read Sample PCM: {error}"))?;
+    Ok(bytes)
 }
 
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
@@ -1731,9 +2097,17 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_multizone_and_stereo_requests_fail_closed() {
+    fn multizone_compiler_shares_sample_and_renders_overlapping_layers_in_host() {
         let source = TempDir::new().unwrap();
         synthetic_ir(source.path(), &[0, 100, -100]).unwrap();
+        for name in ["manifest.json", "instruments.json"] {
+            let path = source.path().join(name);
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let first = doc["selections"][0]["zones"][0].clone();
+            doc["selections"][0]["zones"] = serde_json::json!([first.clone(), first]);
+            fs::write(path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        }
         let all_zones = CompileOptions {
             selection_index: None,
             zone_index: None,
@@ -1742,19 +2116,389 @@ mod tests {
             ignore_loop: false,
             downmix_stereo: false,
         };
-        assert!(LoadedIr::load(source.path(), &all_zones)
+        let report = plan(source.path(), &all_zones).unwrap();
+        assert_eq!(report.zone_count, 2);
+        assert_eq!(report.max_simultaneous_layers, 2);
+        assert_eq!(report.embedded_unique_samples, 1);
+        assert_eq!(report.embedded_pcm_bytes, 6);
+        assert!(report.all_zones);
+        let conflict = CompileOptions {
+            zone_index: Some(0),
+            ..all_zones.clone()
+        };
+        assert!(LoadedIr::load(source.path(), &conflict)
             .err()
             .unwrap()
-            .contains("--all-zones is not implemented"));
+            .contains("conflicts with --zone-index"));
         let downmix = CompileOptions {
             downmix_stereo: true,
             all_zones: false,
-            ..all_zones
+            ..all_zones.clone()
         };
         assert!(LoadedIr::load(source.path(), &downmix)
             .err()
             .unwrap()
             .contains("--downmix-stereo is not implemented"));
+
+        let Ok(host) = std::env::var("SF2_FUNCTONE_BIN") else {
+            return;
+        };
+        let single_options = CompileOptions {
+            all_zones: false,
+            zone_index: Some(0),
+            ..all_zones
+        };
+        let single = compile(
+            source.path(),
+            &source.path().join("single-plugin"),
+            &single_options,
+        )
+        .unwrap();
+        let layered = compile(
+            source.path(),
+            &source.path().join("layered-plugin"),
+            &CompileOptions {
+                approximate: true,
+                all_zones: true,
+                zone_index: None,
+                ..single_options.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(layered.plan.zone_count, 2);
+        assert_eq!(layered.plan.embedded_unique_samples, 1);
+        assert_eq!(
+            layered.plan.embedded_pcm_bytes,
+            single.plan.embedded_pcm_bytes
+        );
+        let store = source.path().join("plugin-store");
+        fs::create_dir(&store).unwrap();
+        let render_test = |bundle: &Path, name: &str| {
+            let wav = source.path().join(name);
+            let output = Command::new(&host)
+                .args(["plugin", "test"])
+                .arg(bundle)
+                .args([
+                    "--sample-rate",
+                    "48000",
+                    "--frames",
+                    "3",
+                    "--frequency",
+                    "440",
+                    "--velocity",
+                    "1",
+                    "--seed",
+                    "7",
+                    "-o",
+                ])
+                .arg(&wav)
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let bytes = fs::read(wav).unwrap();
+            bytes[44..]
+                .chunks_exact(3)
+                .map(|sample| {
+                    let sign = if sample[2] & 0x80 == 0 { 0 } else { 0xff };
+                    i32::from_le_bytes([sample[0], sample[1], sample[2], sign])
+                })
+                .collect::<Vec<_>>()
+        };
+        let mono = render_test(&single.output, "single.wav");
+        let layer = render_test(&layered.output, "layered.wav");
+        assert_eq!(
+            layer,
+            mono.iter().map(|sample| sample * 2).collect::<Vec<_>>()
+        );
+
+        let stress_source = TempDir::new().unwrap();
+        synthetic_ir(stress_source.path(), &[0, 100, -100]).unwrap();
+        for name in ["manifest.json", "instruments.json"] {
+            let path = stress_source.path().join(name);
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let first = doc["selections"][0]["zones"][0].clone();
+            doc["selections"][0]["zones"] = serde_json::json!(vec![first; 8]);
+            fs::write(path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        }
+        let stress_options = CompileOptions {
+            selection_index: None,
+            zone_index: None,
+            all_zones: true,
+            approximate: true,
+            ignore_loop: false,
+            downmix_stereo: false,
+        };
+        let stress_plan = plan(stress_source.path(), &stress_options).unwrap();
+        assert_eq!(stress_plan.max_simultaneous_layers, MAX_SIMULTANEOUS_LAYERS);
+        let stress_bundle = compile(
+            stress_source.path(),
+            &stress_source.path().join("eight-layers"),
+            &stress_options,
+        )
+        .unwrap();
+        let stress_wav = stress_source.path().join("eight-layers.wav");
+        let stress_render = Command::new(&host)
+            .args(["plugin", "test"])
+            .arg(&stress_bundle.output)
+            .args([
+                "--sample-rate",
+                "48000",
+                "--frames",
+                "4096",
+                "--frequency",
+                "440",
+                "--velocity",
+                "1",
+                "--seed",
+                "9",
+                "-o",
+            ])
+            .arg(&stress_wav)
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .output()
+            .unwrap();
+        assert!(
+            stress_render.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stress_render.stderr)
+        );
+        assert_eq!(fs::metadata(stress_wav).unwrap().len(), 44 + 4096 * 3);
+
+        let rejected_source = TempDir::new().unwrap();
+        synthetic_ir(rejected_source.path(), &[0, 100, -100]).unwrap();
+        for name in ["manifest.json", "instruments.json"] {
+            let path = rejected_source.path().join(name);
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let first = doc["selections"][0]["zones"][0].clone();
+            doc["selections"][0]["zones"] = serde_json::json!(vec![first; 9]);
+            fs::write(path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        }
+        assert!(plan(rejected_source.path(), &stress_options)
+            .unwrap_err()
+            .contains("supported maximum is 8"));
+
+        let mut project: serde_json::Value =
+            serde_json::from_str(include_str!("../examples/one-shot-project.template.json"))
+                .unwrap();
+        let layered_manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(layered.output.join("plugin.json")).unwrap()).unwrap();
+        let parameters = project["graphs"]["plugin_voice"]["nodes"]["plugin"]["parameters"]
+            .as_object_mut()
+            .unwrap();
+        parameters.insert(
+            "plugin_id".into(),
+            serde_json::json!({"kind":"literal","value":layered.plan.plugin_id}),
+        );
+        parameters.insert(
+            "plugin_version".into(),
+            serde_json::json!({"kind":"literal","value":layered_manifest["plugin_version"]}),
+        );
+        parameters.insert(
+            "module_sha256".into(),
+            serde_json::json!({"kind":"literal","value":layered_manifest["sha256"]}),
+        );
+        let voice = &mut project["graphs"]["plugin_voice"];
+        let plugin_node = voice["nodes"]["plugin"].clone();
+        voice["nodes"] = serde_json::json!({"plugin":plugin_node});
+        voice["outputs"]["audio"]["source"]["node"] = serde_json::json!("plugin");
+        project["sequences"]["plugin_notes"]["length"] = serde_json::json!("1/1200");
+        project["sequences"]["plugin_notes"]["notes"] = serde_json::json!([
+            {"id":"layered-note","start":"0/1","duration":"1/1200","gate":"1/1200","pitch":{"kind":"degree","value":"69"},"amplitude":1.0}
+        ]);
+        project["graphs"]["main"]["nodes"]["voice"]["voice"]["arguments"]
+            ["envelope_attack_frames"] = serde_json::json!({"kind":"literal","value":"1"});
+        project["graphs"]["main"]["nodes"]["voice"]["voice"]["arguments"]
+            ["envelope_release_frames"] = serde_json::json!({"kind":"literal","value":"10"});
+        let project_path = source.path().join("layered-project.json");
+        fs::write(&project_path, serde_json::to_vec_pretty(&project).unwrap()).unwrap();
+        let explicit = format!("{}={}", layered.plan.plugin_id, layered.output.display());
+        let validate = Command::new(&host)
+            .args(["project", "validate"])
+            .arg(&project_path)
+            .args(["--plugin-bundle", &explicit])
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .output()
+            .unwrap();
+        assert!(
+            validate.status.success(),
+            "{}",
+            String::from_utf8_lossy(&validate.stderr)
+        );
+        let project_wav = source.path().join("layered-project.wav");
+        let project_render = Command::new(&host)
+            .args(["project", "render"])
+            .arg(&project_path)
+            .args(["--plugin-bundle", &explicit, "-o"])
+            .arg(&project_wav)
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .output()
+            .unwrap();
+        assert!(
+            project_render.status.success(),
+            "{}",
+            String::from_utf8_lossy(&project_render.stderr)
+        );
+        let project_hash = hash_file(&project_wav).unwrap();
+        let project_repeat = source.path().join("layered-project-repeat.wav");
+        assert!(Command::new(&host)
+            .args(["project", "render"])
+            .arg(&project_path)
+            .args(["--plugin-bundle", &explicit, "-o"])
+            .arg(&project_repeat)
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(project_hash, hash_file(&project_repeat).unwrap());
+        let project_range = source.path().join("layered-project-range.wav");
+        let ranged = Command::new(&host)
+            .args(["project", "render"])
+            .arg(&project_path)
+            .args(["--plugin-bundle", &explicit, "--range", "0f:3f", "-o"])
+            .arg(&project_range)
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .output()
+            .unwrap();
+        assert!(ranged.status.success());
+        let project_bytes = fs::read(&project_wav).unwrap();
+        assert_eq!(
+            &project_bytes[44..44 + 3 * 3],
+            &fs::read(project_range).unwrap()[44..]
+        );
+        let node_wav = source.path().join("layered-node.wav");
+        let node_render = Command::new(&host)
+            .args(["project", "render"])
+            .arg(&project_path)
+            .args([
+                "--plugin-bundle",
+                &explicit,
+                "--node",
+                "voice",
+                "--port",
+                "audio",
+                "-o",
+            ])
+            .arg(&node_wav)
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .output()
+            .unwrap();
+        assert!(node_render.status.success());
+        assert_eq!(project_hash, hash_file(&node_wav).unwrap());
+        let stem_request = source.path().join("layered-stems.json");
+        fs::write(
+            &stem_request,
+            r#"{"stem_request_version":1,"graph_id":"main","stems":[{"id":"voice","node_id":"voice","port_id":"audio"}]}"#,
+        )
+        .unwrap();
+        let stem_dir = source.path().join("layered-stems");
+        let stem_render = Command::new(&host)
+            .args(["stems", "render"])
+            .arg(&project_path)
+            .args(["--request"])
+            .arg(&stem_request)
+            .args(["--output-dir"])
+            .arg(&stem_dir)
+            .args(["--plugin-bundle", &explicit])
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .output()
+            .unwrap();
+        assert!(stem_render.status.success());
+        assert_eq!(
+            project_hash,
+            hash_file(&stem_dir.join("voice.wav")).unwrap()
+        );
+
+        let range_source = TempDir::new().unwrap();
+        synthetic_ir(range_source.path(), &[0, 100, -100]).unwrap();
+        for name in ["manifest.json", "instruments.json"] {
+            let path = range_source.path().join(name);
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let first = doc["selections"][0]["zones"][0].clone();
+            let mut first = first;
+            first["key_range"] = serde_json::json!([0, 60]);
+            first["velocity_range"] = serde_json::json!([1, 127]);
+            let mut second = first.clone();
+            second["key_range"] = serde_json::json!([61, 127]);
+            second["velocity_range"] = serde_json::json!([1, 63]);
+            second["effective_sample_range"] = serde_json::json!([1, 3]);
+            let mut third = second.clone();
+            third["velocity_range"] = serde_json::json!([64, 127]);
+            third["effective_sample_range"] = serde_json::json!([0, 3]);
+            doc["selections"][0]["zones"] = serde_json::json!([first, second, third]);
+            fs::write(path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        }
+        let range_bundle = compile(
+            range_source.path(),
+            &range_source.path().join("range-plugin"),
+            &CompileOptions {
+                selection_index: None,
+                zone_index: None,
+                all_zones: true,
+                approximate: true,
+                ignore_loop: false,
+                downmix_stereo: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(range_bundle.plan.embedded_unique_samples, 1);
+        assert_eq!(range_bundle.plan.embedded_pcm_bytes, 6);
+        assert_eq!(range_bundle.plan.zone_ranges[0].effective_frames, 3);
+        assert_eq!(range_bundle.plan.zone_ranges[1].effective_frames, 2);
+        assert_eq!(range_bundle.plan.zone_count, 3);
+        let render_range = |name: &str, frequency: f64, velocity: f64| {
+            let wav = range_source.path().join(name);
+            let render = Command::new(&host)
+                .args(["plugin", "test"])
+                .arg(&range_bundle.output)
+                .args([
+                    "--sample-rate",
+                    "48000",
+                    "--frames",
+                    "3",
+                    "--seed",
+                    "8",
+                    "--frequency",
+                ])
+                .arg(frequency.to_string())
+                .arg("--velocity")
+                .arg(velocity.to_string())
+                .arg("-o")
+                .arg(&wav)
+                .output()
+                .unwrap();
+            assert!(
+                render.status.success(),
+                "{}",
+                String::from_utf8_lossy(&render.stderr)
+            );
+            fs::read(wav).unwrap()[44..]
+                .chunks_exact(3)
+                .map(|sample| {
+                    let sign = if sample[2] & 0x80 == 0 { 0 } else { 0xff };
+                    i32::from_le_bytes([sample[0], sample[1], sample[2], sign])
+                })
+                .collect::<Vec<_>>()
+        };
+        let low_velocity = render_range("range-low-velocity.wav", 440.0, 0.25);
+        let high_velocity = render_range("range-high-velocity.wav", 440.0, 0.5);
+        let low_key = render_range(
+            "range-low-key.wav",
+            440.0 * 2.0_f64.powf((60.0 - 69.0) / 12.0),
+            1.0,
+        );
+        let no_match = render_range("range-no-match.wav", 440.0, 0.0);
+        assert_eq!(low_velocity, [6_400, -6_400, 0]);
+        assert_eq!(high_velocity, [0, 12_800, -12_800]);
+        assert!(low_key.iter().any(|sample| *sample != 0));
+        assert_eq!(no_match, [0, 0, 0]);
     }
 
     #[test]

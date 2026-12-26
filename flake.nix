@@ -57,16 +57,17 @@
       registryBuilderFor = system: args:
         let pkgs = pkgsFor.${system};
         in import ./nix/mk-plugin-registry.nix (args // { inherit pkgs; });
-      syntheticSoundFontFor = system: variant:
+      syntheticSoundFontFor = system: variant: multizone:
         let pkgs = pkgsFor.${system};
         in pkgs.runCommand "sf3-synthetic-drum.sf2" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-          python3 ${./scripts/generate-synthetic-sf2.py} "$out" ${if variant then "--variant" else ""}
+          python3 ${./scripts/generate-synthetic-sf2.py} "$out" ${if variant then "--variant" else ""} ${if multizone then "--multizone" else ""}
         '';
       reproducibilityCheckFor = system:
         let
           pkgs = pkgsFor.${system};
-          soundfont = syntheticSoundFontFor system false;
-          changedSoundfont = syntheticSoundFontFor system true;
+          soundfont = syntheticSoundFontFor system false false;
+          changedSoundfont = syntheticSoundFontFor system true false;
+          multiZoneSoundfont = syntheticSoundFontFor system false true;
           first = pluginBuilderFor system {
             inherit soundfont;
             drums = [ 51 51 ];
@@ -98,12 +99,23 @@
             ignoreLoop = true;
             name = "sf3-fixture-plugin-setting-change";
           };
+          multiZone = pluginBuilderFor system {
+            soundfont = multiZoneSoundfont;
+            drums = [ 51 ];
+            approximate = true;
+            allZones = true;
+            name = "sf4-fixture-multizone";
+          };
           registry = registryBuilderFor system {
             bundles = [ first ];
             name = "sf3-fixture-registry.json";
           };
+          multiZoneRegistry = registryBuilderFor system {
+            bundles = [ multiZone ];
+            name = "sf4-fixture-registry.json";
+          };
         in {
-          inherit first second changedNote changedPcm changedSetting registry;
+          inherit first second changedNote changedPcm changedSetting multiZone registry multiZoneRegistry;
           reproducibility = pkgs.runCommand "sf3-plugin-reproducibility" { nativeBuildInputs = [ pkgs.coreutils pkgs.python3 ]; } ''
             for file in plugin.json module.wasm provenance.json; do
               cmp --silent "${first}/bundle/$file" "${second}/bundle/$file"
@@ -113,6 +125,8 @@
               "${first}/bundle/plugin.json" "${changedNote}/bundle/plugin.json" "${changedPcm}/bundle/plugin.json" "${changedSetting}/bundle/plugin.json"
             python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["registry_version"] == 1 and len(d["plugins"]) == 1 and d["plugins"][0]["bundle"] == sys.argv[2]' \
               ${registry} "${first}/bundle"
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["all_zones"] is True and d["zone_count"] == 3 and d["embedded_unique_samples"] == 1 and d["max_simultaneous_layers"] == 2 and d["embedded_pcm_bytes"] == 32' \
+              "${multiZone}/selection-plan.json"
           '';
         };
     in {
@@ -142,6 +156,8 @@
           plugin-builder = test.first;
           plugin-builder-reproducibility = test.reproducibility;
           plugin-registry-builder = test.registry;
+          multizone-plugin-builder = test.multiZone;
+          multizone-registry-builder = test.multiZoneRegistry;
           registry-builder-tests = pkgs.runCommand "sf3-registry-builder-tests" {
             nativeBuildInputs = [ pkgs.python3 ];
           } ''

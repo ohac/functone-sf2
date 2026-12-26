@@ -19,8 +19,9 @@ registry = sf2.lib.${system}.mkPluginRegistry {
 `programs` and `drums` default to empty lists, but at least one must be
 non-empty. `melodicBank`, `drumBank`, and `drumPreset` default to 0, 128, and
 0. `approximate` and `ignoreLoop` default to false. Optional
-`selectionIndex` / `zoneIndex` select one entry from the extracted IR; they do
-not enable unsupported playback features. Lists are range-checked, sorted, and
+`selectionIndex` / `zoneIndex` select one entry from the extracted IR.
+`allZones = true` compiles every resolved Zone in that Selection and conflicts
+with `zoneIndex`; it defaults to false. Lists are range-checked, sorted, and
 deduplicated before they become derivation inputs. `ignoreLoop = true` requires
 `approximate = true`. Builder errors for unsupported zones are surfaced from
 the SF2 CLI; Nix does not invent approximations.
@@ -30,11 +31,14 @@ The output of `mkSoundFontPlugin` contains `bundle/plugin.json`,
 `selection-plan.json`. The derivation validates the SoundFont with `inspect`,
 extracts an IR, runs a compiler plan, compiles the selected one-shot Source,
 checks the Bundle manifest/module hashes and only then publishes the Bundle in
-its output. The current SF4 playback engine remains single-Zone: multi-Zone
-Layering and stereo downmix are not available through this API and are rejected
-by the Compiler. Work IR and intermediate WAVs remain in the derivation build
-directory. Compiler Guest source and the pinned Rust 1.85.1 toolchain come from
-the existing `functone-sf2` package; Guest compilation is locked and offline.
+its output. With `allZones = true`, it passes `--all-zones` to both plan and
+compile. The Compiler shares each referenced PCM Sample once and generates
+per-Zone range, loop, tuning, and envelope descriptors. The Guest selects all
+inclusive Key/Velocity matches and mixes their layers. Stereo linked-pair
+downmix remains unsupported and is rejected. Work IR and intermediate WAVs
+remain in the derivation build directory. Compiler Guest source and the pinned
+Rust 1.85.1 toolchain come from the existing `functone-sf2` package; Guest
+compilation is locked and offline.
 
 `mkPluginRegistry` expects the standard Plugin derivation shape above and
 inspects `${pluginDerivation}/bundle` **at build time only**. Its Python
@@ -71,8 +75,10 @@ ID/Version in the Local Store: PM5 rejects a Module or Manifest hash conflict.
 ## Verification fixture
 
 `scripts/generate-synthetic-sf2.py` creates a small self-authored SF2 file with
-one mono drum sample. `nix flake check` uses it to build two differently named
-Plugin Derivations, compares their Plugin Manifest, Module, and Provenance
-bytes, and builds a PM5 Registry. This tests an independent build with a
-different Store output path without requiring a licensed external SoundFont.
-It is not an acoustic-quality test.
+one mono drum Sample and an optional three-Zone variant. `nix flake check`
+builds the multi-Zone variant with `allZones = true` and verifies its plan
+reports three Zones, one unique Sample, and two maximum simultaneous layers.
+It also builds differently named Plugin Derivations, compares their Plugin
+Manifest, Module, and Provenance bytes, and builds a PM5 Registry. This tests
+the build pipeline without a licensed external SoundFont; it is not an
+acoustic-quality test.

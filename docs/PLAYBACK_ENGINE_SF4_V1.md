@@ -1,46 +1,75 @@
-# SF4 Playback Engine v1 (partial)
+# SF4 Playback Engine v1 (Multi-Zone, partial)
 
-This document describes the `sf4-zone-engine-1` guest path currently present in
-the compiler. It is not a general SF2 synthesizer and does not supersede the
-historical contract in [ONE_SHOT_PLUGIN_V1.md](ONE_SHOT_PLUGIN_V1.md).
+This document describes the `sf4-zone-engine-1` single-Zone path and the
+separately identified `sf4-multizone-engine-1` path. Neither is a general SF2
+synthesizer. The historical one-shot contract remains in
+[ONE_SHOT_PLUGIN_V1.md](ONE_SHOT_PLUGIN_V1.md).
 
-## Supported behavior
+## Zone selection and shared storage
 
-- One explicitly selected IR sound and one explicitly selected Zone.
-- Mono PCM16 or PCM24, with linear interpolation and Q4.28 output.
-- Inclusive MIDI key and velocity ranges. ABI velocity is mapped to MIDI by
-  `roundTiesToEven(velocity * 127)`.
-- Sample Modes 0 (no loop), 1 (continuous loop), and 3 (loop until release).
-  Loop bounds are the IR v1 effective-range-relative, half-open interval.
-  Mode 3 uses ABI `gate_frames` as the release boundary. At that boundary the
-  guest leaves the loop at the phase reached at the gate and continues toward
-  Sample End. Mode 1 continues looping after the gate.
-- The Volume Envelope delay, attack, hold, decay, sustain, and release
-  generators. Timecents convert with `2^(timecents/1200)`; values at the SF2
-  minimum sentinel `-12000` are treated as zero. Sustain centibels convert to
-  linear gain with `10^(-cb/200)`. Stage curves are linear approximations.
-  The guest derives release from ABI `gate_frames`; a Project may also apply
-  its Host-side Note Envelope, so authors should avoid accidental double
-  shaping.
-- Root Key, Original Pitch, Pitch Correction, Coarse/Fine Tune, Scale Tuning,
-  Initial Attenuation, and linear velocity gain from the SF2 v1 converter.
+Without `--all-zones`, the existing single-Zone choice is retained. With
+`--all-zones`, one Selection is required and all of its resolved IR Zones are
+compiled in IR order. `--selection-index` remains required for multiple
+Selections, and `--zone-index` conflicts with `--all-zones`.
 
-Each frame is derived from voice-relative frame position, so loop phase does
-not depend on Process block boundaries. Interpolation wraps at an active loop
-end and clamps at Sample End. No automatic Project tail is requested.
+Each Guest Zone descriptor stores a Sample-table reference, PCM byte offset,
+PCM format/rate, Effective Start/End, Loop range, inclusive Key/Velocity
+ranges, root/tuning, attenuation, and Volume Envelope values. A referenced
+Sample's PCM storage is embedded once per Sample index; a Zone can use a
+different effective subrange of the same storage. The compiler currently
+limits a Selection to 32 Zones, 32 unique Samples, 8 simultaneous matching
+Layers, and 16 MiB of aggregate embedded PCM. The maximum Layer count is
+computed over all 128 MIDI Keys and Velocities and rejected during planning if
+it exceeds eight. Each input WAV is hash-checked before embedding. The SF3 Nix
+Builder exposes this mode as `allZones = true` (default false) and includes
+the choice in the Derivation inputs.
+
+The Guest maps frequency to MIDI Key using equal-tempered A440 and
+round-to-nearest, ties-to-even. ABI velocity is mapped to MIDI velocity with
+`roundTiesToEven(velocity * 127)`. Zone Key and Velocity endpoints are
+inclusive. Every matching Zone plays; no matching Zone produces silence.
+Zone iteration follows the resolved IR order.
+
+## Layer mix
+
+The multi-Zone path linearly interpolates each matching PCM source, applies
+that Zone's velocity, attenuation, and envelope gain, and rounds each weighted
+contribution to a Q4.28-scaled Q32 subunit (Q4.60 accumulator). Contributions
+are accumulated in deterministic Zone order using `i128`. The sum is divided
+by `2^32` with ties-to-even and saturated to signed Q4.28 once at the final
+output. It does not saturate each Zone to Q4.28 before adding. The legacy
+single-Zone path retains its prior interpolation/quantization ordering.
+
+## Playback features
+
+- Mono PCM16 and PCM24, little-endian decoding, linear interpolation, Q4.28
+  output.
+- SF2 Sample Modes 0 (no loop), 1 (continuous loop), and 3 (loop until
+  release), independently stored per Zone. Loop bounds are half-open and
+  relative to the Zone's effective Sample range. Mode 3 uses ABI `gate_frames`
+  as its release boundary, then proceeds from the release phase to Sample End.
+- Volume Envelope delay, attack, hold, decay, sustain, and release generators.
+  Timecents use `2^(timecents/1200)`; minimum sentinel `-12000` becomes zero.
+  Sustain centibels use `10^(-cb/200)`. Stage curves are linear approximations.
+  Guest release follows `gate_frames`. A Project may additionally apply its
+  Host Note Envelope, so both layers of shaping must be considered.
+- Per-Zone Root Key, Original Pitch, Pitch Correction, Coarse/Fine Tune, Scale
+  Tuning, Initial Attenuation, and linear velocity gain.
+
+All positioning is derived from the request's voice-relative start frame, so
+Process Block boundaries do not reset loop or sample position. No automatic
+Project tail is requested.
 
 ## Explicit limitations
 
-`--all-zones` and `--downmix-stereo` are currently rejected. A single Zone is
-required, so there is no Layer mix, Sample deduplication across Zones, Key/Velocity
-switching between Zones, or stereo-pair downmix. Stereo and linked Samples
-remain rejected. Key Number to Hold/Decay scaling (Generators 39/40), filters,
-modulation envelope/LFO, the full Modulator matrix, sends, exclusive class,
-choke, and automatic tail extension are not synthesized. The IR retains source
-generator and modulator data; `--plan --json` lists supported and unsupported
-operators and loop/resource information.
+Stereo/linked Samples are still rejected. `--downmix-stereo` is not
+implemented. SF2 default Modulators and explicit Modulator execution, Key
+Number to Hold/Decay scaling (Generators 39/40), filters, modulation
+envelope/LFO, sends, exclusive class/choke, and automatic tail extension are
+not synthesized. Unsupported source data remains in IR and is reported by
+the plan/provenance; `--approximate` is still required. This is not complete
+SF2 playback compatibility.
 
-`--approximate` remains required. `--ignore-loop --approximate` explicitly
-turns a selected loop off. The compiler does not claim complete SF2 playback
-compatibility. Host limits remain 32 MiB Module, 64 MiB Guest Memory, and 4096
-Frames per Process call. The compiler retains the 16 MiB embedded PCM bound.
+The Guest/Host limits remain 32 MiB Module, 64 MiB Guest Memory, and 4096
+Frames per Process call. The compiler retains the 16 MiB PCM bound. Multi-Zone
+and single-Zone engine domains have distinct Plugin Build Identity.

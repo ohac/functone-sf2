@@ -12,4 +12,6 @@ pub const SAMPLE_MODE: u16 = 0;
 pub const LOOP_RANGE: [u32; 2] = [0, 0];
 pub const ENVELOPE_ENABLED: bool = false;
 pub const ENVELOPE_SECONDS: [f64; 6] = [0.0; 6];
+pub const MULTI_ZONE: bool = false;
+pub static ZONES: &[crate::ZoneDescriptor] = &[];
 pub static PCM: &[u8] = &[0, 0];

@@ -29,6 +29,8 @@ emits the existing PM5 Registry v1 shape without IFD. Functone's existing
 
 Sample-bearing Plugin modules and original SF2 waveform data must not be
 redistributed unless the source license explicitly permits it. Reproducible
-builds do not grant redistribution rights. SF4 has a partial single-Zone
-loop/envelope implementation, but multi-Zone selection, Layer mixing, and
-linked-Stereo downmix are not complete. SF5 remains Planned.
+builds do not grant redistribution rights. SF4 now has Multi-Zone selection,
+shared PCM storage, deterministic Layer mixing, per-Zone loop/envelope/tuning,
+and an `allZones` Nix Builder option. Linked-Stereo downmix and broader SF2
+Generator/Modulator coverage remain incomplete, so SF4 is still In progress.
+SF5 remains Planned.

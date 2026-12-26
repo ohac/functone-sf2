@@ -40,20 +40,23 @@ compressed content are rejected rather than silently converted.
 
 See [Roadmap](docs/ROADMAP.md) and [IR v1](docs/IR_V1.md).
 
-The current SF4 increment still compiles exactly one IR sound and Zone. It adds
-continuous and loop-until-release playback and basic Volume Envelope stages.
-Multi-Zone switching/layers and stereo downmix are not implemented;
-`--all-zones` and `--downmix-stereo` fail explicitly. `--approximate` remains
+SF4 now compiles one Selection's resolved Zones with `--all-zones`. The Guest
+selects inclusive MIDI Key/Velocity matches, plays all matching layers, and
+stores each referenced PCM Sample once while preserving Zone-specific ranges,
+loops, tuning, attenuation, and envelopes. Layer contributions use a wide
+Q4.28-scaled accumulator and one final ties-to-even conversion/saturation.
+Stereo/linked-sample downmix remains unsupported, and `--approximate` remains
 required because the Modulator matrix and complete SF2 behavior are not
 implemented. See [SF4 Playback Engine v1](docs/PLAYBACK_ENGINE_SF4_V1.md) and
-[SF4 Completion](docs/SF4_COMPLETION.md) for verified behavior and remaining
-work. [One-shot Plugin v1](docs/ONE_SHOT_PLUGIN_V1.md) remains the historical
-SF2 conversion contract.
+[SF4 Completion](docs/SF4_COMPLETION.md) for remaining work.
+[One-shot Plugin v1](docs/ONE_SHOT_PLUGIN_V1.md) remains the historical
+single-Zone conversion contract.
 
 ### Nix Builder (SF3)
 
 The Flake exports `lib.<system>.mkSoundFontPlugin` and
-`lib.<system>.mkPluginRegistry`. A Builder derivation runs `inspect`, `extract`,
+`lib.<system>.mkPluginRegistry`; `allZones = true` enables the Multi-Zone
+Compiler path. A Builder derivation runs `inspect`, `extract`,
 `compile --plan`, and `compile`, then validates the Bundle. The Registry helper
 reads generated Bundles only during its build phase, so using a Plugin
 Derivation does not require IFD. See [Nix Builder](docs/NIX_BUILDER.md) and the

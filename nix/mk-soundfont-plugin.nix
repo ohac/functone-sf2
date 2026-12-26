@@ -10,6 +10,7 @@
 , ignoreLoop ? false
 , selectionIndex ? null
 , zoneIndex ? null
+, allZones ? false
 , name ? null
 }:
 
@@ -30,6 +31,7 @@ let
   indexFlags = lib.concatStringsSep " " (
     (lib.optional (selectionIndex != null) "--selection-index ${toString selectionIndex}")
     ++ (lib.optional (zoneIndex != null) "--zone-index ${toString zoneIndex}")
+    ++ (lib.optional allZones "--all-zones")
   );
   approximationFlags = lib.concatStringsSep " " (
     (lib.optional approximate "--approximate")
@@ -41,7 +43,7 @@ let
     then builtins.path { path = soundfont; name = "source.sf2"; }
     else toString soundfont;
   outputName = if name != null then lib.strings.sanitizeDerivationName name
-    else "sf2-plugin-${if normalizedDrums != [ ] then "drums" else "programs"}-${builtins.substring 0 12 (builtins.hashString "sha256" (builtins.toJSON [ normalizedPrograms normalizedDrums melodicBank drumBank drumPreset selectionIndex zoneIndex approximate ignoreLoop ]))}";
+    else "sf2-plugin-${if normalizedDrums != [ ] then "drums" else "programs"}-${builtins.substring 0 12 (builtins.hashString "sha256" (builtins.toJSON [ normalizedPrograms normalizedDrums melodicBank drumBank drumPreset selectionIndex zoneIndex allZones approximate ignoreLoop ]))}";
 in
 if normalizedPrograms == [ ] && normalizedDrums == [ ] then
   throw "mkSoundFontPlugin: select at least one item with programs or drums"
@@ -52,8 +54,9 @@ else if !builtins.isInt melodicBank || melodicBank < 0 || melodicBank > 16383
      || !builtins.isInt drumPreset || drumPreset < 0 || drumPreset > 127 then
   throw "mkSoundFontPlugin: bank and preset values are outside the supported MIDI/SF2 range"
 else if selectionIndex != null && (!builtins.isInt selectionIndex || selectionIndex < 0)
-     || zoneIndex != null && (!builtins.isInt zoneIndex || zoneIndex < 0) then
-  throw "mkSoundFontPlugin: selectionIndex and zoneIndex must be non-negative integers"
+     || zoneIndex != null && (!builtins.isInt zoneIndex || zoneIndex < 0)
+     || allZones && zoneIndex != null then
+  throw "mkSoundFontPlugin: selectionIndex/zoneIndex must be non-negative integers and allZones conflicts with zoneIndex"
 else
   pkgs.runCommand outputName {
     nativeBuildInputs = [ pkgs.python3 ];
