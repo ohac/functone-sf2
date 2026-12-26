@@ -37,28 +37,38 @@ intentional and ensure new behavior cannot reuse the old Plugin identity.
   exclusive class/choke, and automatic tail extension.
 - Complete synthetic SF2 matrix for PCM16/24, multiple ranges/layers, loop
   edge cases, and linked pairs.
-- End-to-end Host Project tests for loop release and envelope behavior.
 - SF3 Nix builder option integration for all-zone or downmix selection.
 
 ## Verification performed for this increment
 
 On the current NixOS x86_64-linux environment:
 
-- Workspace `cargo test --locked`: 9 unit tests and 5 CLI tests passed.
+- Workspace `cargo test --locked`: 11 unit tests and 5 CLI tests passed,
+  including the Host loop Project test when `SF2_FUNCTONE_BIN` is set.
 - Guest native unit tests: 3 tests cover continuous-loop wrap, Loop Until
   Release boundary math, and Volume Envelope stages.
 - Native release build, strict Clippy, formatting, and
   `wasm32-unknown-unknown` Guest release build passed.
-- Existing SF2 Host smoke tests passed for the unchanged no-loop fixture.
+- Functone Release Host loop fixture: Validate, deterministic Full Render,
+  Exact Range PCM match, Node Output hash, and Stem hash passed. The fixture
+  covers continuous loop, Loop Until Release, and a Guest envelope under the
+  Host voice envelope.
 - `nix flake check` and `nix build .#functone-sf2 --no-link` passed after the
   source changes. This reran the SF3 synthetic Builder, Registry generation,
   and build reproducibility derivations. aarch64-linux was omitted as
   incompatible with the available x86_64 host.
 
-The new loop/envelope tests exercise the Guest's deterministic stage/position
-functions, but an actual Host-rendered looped or enveloped SF2 fixture has not
-yet been completed. The full PM5 runtime matrix (Tiny management, project
-render, conflict, and removal cases) was not rerun. Locally installed TimGM
+An actual Host Project test now compiles synthetic looped Zones and runs
+`project validate` and `project render` through the Functone Release Host. It
+checks repeated-render hashes, Exact Range PCM equality, continuous-loop
+wrap, Loop Until Release reaching Sample End, and a Guest Volume Envelope
+attack under the Host's own voice envelope. This confirms that the current
+Host path supplies the expected `gate_frames` boundary for this fixture. The
+Guest and Host envelopes are both active in the enveloped case, so their
+combined shaping is observable; it is not an SF2 envelope compatibility
+claim. Node Output and Stem match the loop fixture's Full Render. The full
+PM5 runtime matrix (Tiny management, conflict, and removal cases) was not
+rerun. Locally installed TimGM
 SoundFont files were found in unrelated Python virtual environments, but their
 license and redistribution terms were not verified, so they were not used. No
 external audio data was downloaded.
@@ -79,8 +89,7 @@ those modes. PM5 Registry behavior and Functone source were not changed.
 
 Implement and test full-selection Zone descriptors, shared PCM storage,
 inclusive Key/Velocity selection, deterministic multi-layer wide accumulation,
-and stereo-pair downmix; expand synthetic SF2 fixtures; verify loop and envelope
-through the actual Functone Host and Project paths; then rerun SF3 builder,
-Registry, reproducibility, and Full/Tiny integration checks. Real SoundFont
-validation remains conditional on a locally available, license-compatible
-input.
+and stereo-pair downmix; expand the synthetic SF2 fixture matrix, then rerun
+SF3 builder, Registry, reproducibility, and Full/Tiny integration checks. Real
+SoundFont validation remains conditional on a locally available,
+license-compatible input.

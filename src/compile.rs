@@ -1758,6 +1758,229 @@ mod tests {
     }
 
     #[test]
+    fn loop_release_is_exercised_through_the_functone_host_project_path() {
+        let Ok(host) = std::env::var("SF2_FUNCTONE_BIN") else {
+            return;
+        };
+        let host = Path::new(&host);
+        let temporary = TempDir::new().unwrap();
+        let store = temporary.path().join("store");
+        fs::create_dir(&store).unwrap();
+        let mut hashes = Vec::new();
+        for mode in [1_i16, 3_i16] {
+            let ir = temporary.path().join(format!("ir-{mode}"));
+            fs::create_dir(&ir).unwrap();
+            synthetic_ir(&ir, &[1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000]).unwrap();
+            for relative in ["manifest.json", "instruments.json"] {
+                let path = ir.join(relative);
+                let mut document: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                document["selections"][0]["zones"][0]["effective_loop_range"] =
+                    serde_json::json!([2, 6]);
+                document["selections"][0]["zones"][0]["instrument_local_generators"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(
+                        serde_json::json!({"operator":54,"amount":{"kind":"signed","value":mode}}),
+                    );
+                if mode == 3 {
+                    let generators = document["selections"][0]["zones"][0]
+                        ["instrument_local_generators"]
+                        .as_array_mut()
+                        .unwrap();
+                    for (operator, value) in [
+                        (33, -12000),
+                        (34, -10000),
+                        (35, -12000),
+                        (36, -10000),
+                        (37, 600),
+                        (38, -10000),
+                    ] {
+                        generators.push(serde_json::json!({
+                            "operator": operator,
+                            "amount": {"kind":"signed", "value":value}
+                        }));
+                    }
+                }
+                fs::write(path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+            }
+            let bundle = temporary.path().join(format!("plugin-{mode}"));
+            let built = compile(
+                &ir,
+                &bundle,
+                &CompileOptions {
+                    selection_index: None,
+                    zone_index: None,
+                    all_zones: false,
+                    approximate: true,
+                    ignore_loop: false,
+                    downmix_stereo: false,
+                },
+            )
+            .unwrap();
+            let mut project: serde_json::Value =
+                serde_json::from_str(include_str!("../examples/one-shot-project.template.json"))
+                    .unwrap();
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(bundle.join("plugin.json")).unwrap()).unwrap();
+            let parameters = project["graphs"]["plugin_voice"]["nodes"]["plugin"]["parameters"]
+                .as_object_mut()
+                .unwrap();
+            parameters.insert(
+                "plugin_id".into(),
+                serde_json::json!({"kind":"literal","value":built.plan.plugin_id}),
+            );
+            parameters.insert(
+                "plugin_version".into(),
+                serde_json::json!({"kind":"literal","value":manifest["plugin_version"]}),
+            );
+            parameters.insert(
+                "module_sha256".into(),
+                serde_json::json!({"kind":"literal","value":manifest["sha256"]}),
+            );
+            let voice = &mut project["graphs"]["plugin_voice"];
+            let plugin = voice["nodes"]["plugin"].clone();
+            voice["nodes"] = serde_json::json!({"plugin":plugin});
+            voice["outputs"]["audio"]["source"]["node"] = serde_json::json!("plugin");
+            project["sequences"]["plugin_notes"]["length"] = serde_json::json!("1/1200");
+            project["sequences"]["plugin_notes"]["notes"] = serde_json::json!([
+                {"id":"loop-note","start":"0/1","duration":"1/1200","gate":"1/1200","pitch":{"kind":"degree","value":"69"},"amplitude":1.0}
+            ]);
+            project["graphs"]["main"]["nodes"]["voice"]["voice"]["arguments"]
+                ["envelope_attack_frames"] = serde_json::json!({"kind":"literal","value":"1"});
+            project["graphs"]["main"]["nodes"]["voice"]["voice"]["arguments"]
+                ["envelope_release_frames"] = serde_json::json!({"kind":"literal","value":"10"});
+            let project_path = temporary.path().join(format!("project-{mode}.json"));
+            fs::write(&project_path, serde_json::to_vec_pretty(&project).unwrap()).unwrap();
+            let explicit = format!("{}={}", built.plan.plugin_id, bundle.display());
+            let validate = Command::new(host)
+                .args(["project", "validate"])
+                .arg(&project_path)
+                .args(["--plugin-bundle", &explicit])
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .output()
+                .unwrap();
+            assert!(
+                validate.status.success(),
+                "{}",
+                String::from_utf8_lossy(&validate.stderr)
+            );
+            let output = temporary.path().join(format!("full-{mode}.wav"));
+            let render = Command::new(host)
+                .args(["project", "render"])
+                .arg(&project_path)
+                .args(["--plugin-bundle", &explicit, "-o"])
+                .arg(&output)
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .output()
+                .unwrap();
+            assert!(
+                render.status.success(),
+                "{}",
+                String::from_utf8_lossy(&render.stderr)
+            );
+            let first_hash = hash_file(&output).unwrap();
+            let second = temporary.path().join(format!("repeat-{mode}.wav"));
+            assert!(Command::new(host)
+                .args(["project", "render"])
+                .arg(&project_path)
+                .args(["--plugin-bundle", &explicit, "-o"])
+                .arg(&second)
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .status()
+                .unwrap()
+                .success());
+            assert_eq!(first_hash, hash_file(&second).unwrap());
+            let range = temporary.path().join(format!("range-{mode}.wav"));
+            let range_render = Command::new(host)
+                .args(["project", "render"])
+                .arg(&project_path)
+                .args(["--plugin-bundle", &explicit, "--range", "0f:30f", "-o"])
+                .arg(&range)
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .output()
+                .unwrap();
+            assert!(
+                range_render.status.success(),
+                "{}",
+                String::from_utf8_lossy(&range_render.stderr)
+            );
+            let full_bytes = fs::read(&output).unwrap();
+            let range_bytes = fs::read(&range).unwrap();
+            assert_eq!(&full_bytes[44..44 + 30 * 3], &range_bytes[44..]);
+            let node = temporary.path().join(format!("node-{mode}.wav"));
+            let node_render = Command::new(host)
+                .args(["project", "render"])
+                .arg(&project_path)
+                .args([
+                    "--plugin-bundle",
+                    &explicit,
+                    "--node",
+                    "voice",
+                    "--port",
+                    "audio",
+                    "-o",
+                ])
+                .arg(&node)
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .output()
+                .unwrap();
+            assert!(
+                node_render.status.success(),
+                "{}",
+                String::from_utf8_lossy(&node_render.stderr)
+            );
+            assert_eq!(hash_file(&output).unwrap(), hash_file(&node).unwrap());
+            let request = temporary.path().join(format!("stems-{mode}.json"));
+            fs::write(
+                &request,
+                r#"{"stem_request_version":1,"graph_id":"main","stems":[{"id":"voice","node_id":"voice","port_id":"audio"}]}"#,
+            )
+            .unwrap();
+            let stem_dir = temporary.path().join(format!("stem-dir-{mode}"));
+            let stem_render = Command::new(host)
+                .args(["stems", "render"])
+                .arg(&project_path)
+                .args(["--request"])
+                .arg(&request)
+                .args(["--output-dir"])
+                .arg(&stem_dir)
+                .args(["--plugin-bundle", &explicit])
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .output()
+                .unwrap();
+            assert!(
+                stem_render.status.success(),
+                "{}",
+                String::from_utf8_lossy(&stem_render.stderr)
+            );
+            assert_eq!(
+                hash_file(&output).unwrap(),
+                hash_file(&stem_dir.join("voice.wav")).unwrap()
+            );
+            let bytes = full_bytes;
+            let samples = bytes[44..]
+                .chunks_exact(3)
+                .map(|sample| {
+                    let sign = if sample[2] & 0x80 != 0 { 0xff } else { 0 };
+                    i32::from_le_bytes([sample[0], sample[1], sample[2], sign])
+                })
+                .collect::<Vec<_>>();
+            assert!(samples.len() >= 31);
+            hashes.push((mode, samples, first_hash));
+        }
+        assert_ne!(hashes[0].2, hashes[1].2);
+        // Continuous mode is still looping at frame 24; Loop Until Release has
+        // advanced beyond the Sample End by that same point.
+        assert_ne!(hashes[0].1[24], 0);
+        assert_eq!(hashes[1].1[24], 0);
+        // The mode-3 fixture also has a short Guest Volume Envelope. Its
+        // delayed attack is applied in addition to the Host's voice envelope.
+        assert_eq!(hashes[1].1[0], 0);
+        assert!(hashes[1].1[1..8].iter().any(|sample| *sample != 0));
+    }
+
+    #[test]
     fn rejects_ir_sample_path_traversal() {
         let source = TempDir::new().unwrap();
         synthetic_ir(source.path(), &[0, 1, -1]).unwrap();
