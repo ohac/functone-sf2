@@ -11,6 +11,7 @@
 , selectionIndex ? null
 , zoneIndex ? null
 , allZones ? false
+, downmixStereo ? false
 , name ? null
 }:
 
@@ -32,6 +33,7 @@ let
     (lib.optional (selectionIndex != null) "--selection-index ${toString selectionIndex}")
     ++ (lib.optional (zoneIndex != null) "--zone-index ${toString zoneIndex}")
     ++ (lib.optional allZones "--all-zones")
+    ++ (lib.optional downmixStereo "--downmix-stereo")
   );
   approximationFlags = lib.concatStringsSep " " (
     (lib.optional approximate "--approximate")
@@ -43,7 +45,7 @@ let
     then builtins.path { path = soundfont; name = "source.sf2"; }
     else toString soundfont;
   outputName = if name != null then lib.strings.sanitizeDerivationName name
-    else "sf2-plugin-${if normalizedDrums != [ ] then "drums" else "programs"}-${builtins.substring 0 12 (builtins.hashString "sha256" (builtins.toJSON [ normalizedPrograms normalizedDrums melodicBank drumBank drumPreset selectionIndex zoneIndex allZones approximate ignoreLoop ]))}";
+    else "sf2-plugin-${if normalizedDrums != [ ] then "drums" else "programs"}-${builtins.substring 0 12 (builtins.hashString "sha256" (builtins.toJSON [ normalizedPrograms normalizedDrums melodicBank drumBank drumPreset selectionIndex zoneIndex allZones downmixStereo approximate ignoreLoop ]))}";
 in
 if normalizedPrograms == [ ] && normalizedDrums == [ ] then
   throw "mkSoundFontPlugin: select at least one item with programs or drums"

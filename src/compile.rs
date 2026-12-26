@@ -61,6 +61,11 @@ pub struct CompilePlan {
     pub unsupported_generators: Vec<u16>,
     pub loop_modes: Vec<String>,
     pub embedded_unique_samples: usize,
+    pub stereo_pair_count: usize,
+    pub mono_sample_count: usize,
+    pub unique_pcm_sample_count: usize,
+    pub logical_layer_count: usize,
+    pub downmix_method: String,
     pub max_simultaneous_layers: usize,
     pub all_zones: bool,
     pub zone_ranges: Vec<ZoneRangePlan>,
@@ -93,7 +98,7 @@ pub struct CompileResult {
     pub output: PathBuf,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct IrManifest {
     ir_schema_version: u32,
@@ -112,7 +117,7 @@ struct IrManifest {
     warnings: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct IrSource {
     name: String,
@@ -127,7 +132,7 @@ struct IrSource {
     sample_count: usize,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct IrSettings {
     melodic_bank: u16,
@@ -234,6 +239,10 @@ struct IrSampleFile {
     linked_sample_index: u16,
     source_range: [u32; 2],
     loop_range: [u32; 2],
+    #[serde(default)]
+    original_pitch: Option<u8>,
+    #[serde(default)]
+    pitch_correction: Option<i8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -270,6 +279,7 @@ struct BuildIdentityInput<'a> {
     target: &'a str,
     approximation_mode: &'a str,
     ignore_loop: bool,
+    downmix_stereo: bool,
     abi_version: u32,
 }
 
@@ -315,6 +325,8 @@ struct Provenance {
     all_zones: bool,
     zone_count: usize,
     unique_sample_count: usize,
+    stereo_pair_count: usize,
+    downmix_method: String,
     selection_kind: String,
     selection_name: String,
     selection_bank: u16,
@@ -354,6 +366,9 @@ struct LoadedIr {
     runtime_zones: Vec<RuntimeZone>,
     embedded_pcm: Vec<u8>,
     all_zones: bool,
+    multi_zone_engine: bool,
+    downmix_stereo: bool,
+    paired_sample: Option<IrSampleFile>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -375,45 +390,104 @@ struct RuntimeZone {
     loop_range: [u32; 2],
     envelope_enabled: bool,
     envelope: [f64; 6],
+    stereo_pair: bool,
 }
 
 impl LoadedIr {
     fn load(root: &Path, options: &CompileOptions) -> Result<Self, String> {
-        if options.all_zones {
-            if options.zone_index.is_some() {
+        if options.all_zones || options.downmix_stereo {
+            if options.all_zones && options.zone_index.is_some() {
                 return Err("--all-zones conflicts with --zone-index".into());
             }
             let mut first_options = options.clone();
             first_options.all_zones = false;
-            first_options.zone_index = Some(0);
+            let selection_zone_count = if options.all_zones {
+                0
+            } else {
+                options.zone_index.unwrap_or(0)
+            };
+            first_options.zone_index = Some(selection_zone_count);
             let mut loaded = Self::load_one(root, &first_options, true)?;
-            let count = loaded.selection.zones.len();
-            if count == 0 || count > MAX_ZONE_COUNT {
+            let selection_count = loaded.selection.zones.len();
+            if selection_count == 0 || selection_count > MAX_ZONE_COUNT {
                 return Err(format!(
-                    "selection has {count} Zones; supported maximum is {MAX_ZONE_COUNT}"
+                    "selection has {selection_count} Zones; supported maximum is {MAX_ZONE_COUNT}"
                 ));
             }
+            let zone_indices = if options.all_zones {
+                (0..selection_count).collect::<Vec<_>>()
+            } else {
+                vec![selection_zone_count]
+            };
             let mut sample_storage = Vec::new();
             let mut sample_offsets =
                 std::collections::BTreeMap::<usize, (u32, IrSampleFile)>::new();
-            let mut runtime_zones = Vec::with_capacity(count);
+            let mut runtime_zones = Vec::with_capacity(zone_indices.len());
+            let mut source_sample_ids = BTreeSet::new();
             let mut ignored_features = loaded
                 .ignored_features
                 .iter()
                 .cloned()
                 .collect::<BTreeSet<_>>();
-            append_runtime_zone(
-                root,
-                &loaded,
-                &mut sample_storage,
-                &mut sample_offsets,
-                &mut runtime_zones,
-            )?;
-            for index in 1..count {
-                let mut zone_options = first_options.clone();
-                zone_options.zone_index = Some(index);
-                let zone = Self::load_one(root, &zone_options, false)?;
+            let mut consumed = BTreeSet::new();
+            for index in zone_indices {
+                if !consumed.insert(index) {
+                    continue;
+                }
+                let zone = if index == selection_zone_count {
+                    loaded.clone_for_zone()
+                } else {
+                    let mut zone_options = first_options.clone();
+                    zone_options.zone_index = Some(index);
+                    Self::load_one(root, &zone_options, false)?
+                };
                 ignored_features.extend(zone.ignored_features.iter().cloned());
+                source_sample_ids.insert(zone.sample.sample_index);
+                if let Some(pair) = &zone.paired_sample {
+                    source_sample_ids.insert(pair.sample_index);
+                }
+                if source_sample_ids.len() > MAX_UNIQUE_SAMPLE_COUNT {
+                    return Err(format!(
+                        "selection references more than {MAX_UNIQUE_SAMPLE_COUNT} unique PCM Samples"
+                    ));
+                }
+                if let Some(pair) = &zone.paired_sample {
+                    let companion_indices = loaded
+                        .selection
+                        .zones
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(candidate, candidate_zone)| {
+                            (candidate != index && candidate_zone.sample_index == pair.sample_index)
+                                .then_some(candidate)
+                        })
+                        .collect::<Vec<_>>();
+                    let mut matching_companions = Vec::new();
+                    for companion_index in companion_indices.iter().copied() {
+                        let mut companion_options = first_options.clone();
+                        companion_options.zone_index = Some(companion_index);
+                        let companion = Self::load_one(root, &companion_options, false)?;
+                        if same_stereo_layer_config(
+                            &zone.runtime_zones[0],
+                            &companion.runtime_zones[0],
+                        ) {
+                            matching_companions.push(companion_index);
+                        }
+                    }
+                    if matching_companions.len() > 1 {
+                        return Err(format!(
+                            "Stereo Pair for Zone {index} has multiple matching companion Zones"
+                        ));
+                    }
+                    if let Some(companion_index) = matching_companions.first().copied() {
+                        consumed.insert(companion_index);
+                    } else if !companion_indices.is_empty() {
+                        return Err(format!(
+                            "Stereo Pair Zone {index} has linked Zone records {:?}, but none has matching Key/Velocity range, Effective Range, Loop, Tuning, Gain, and Envelope",
+                            companion_indices
+                        ));
+                    }
+                }
                 append_runtime_zone(
                     root,
                     &zone,
@@ -425,10 +499,42 @@ impl LoadedIr {
             loaded.runtime_zones = runtime_zones;
             loaded.embedded_pcm = sample_storage;
             loaded.ignored_features = ignored_features.into_iter().collect();
-            loaded.all_zones = true;
+            loaded.all_zones = options.all_zones;
+            loaded.multi_zone_engine = true;
+            loaded.downmix_stereo = options.downmix_stereo;
             return Ok(loaded);
         }
         Self::load_one(root, options, true)
+    }
+
+    fn clone_for_zone(&self) -> Self {
+        Self {
+            manifest: self.manifest.clone(),
+            selection_index: self.selection_index,
+            zone_index: self.zone_index,
+            selection: self.selection.clone(),
+            selected_percussion_note: self.selected_percussion_note,
+            zone: self.zone.clone(),
+            sample: self.sample.clone(),
+            instruments_document_sha256: self.instruments_document_sha256.clone(),
+            sample_pcm: self.sample_pcm.clone(),
+            root_key: self.root_key,
+            scale_tuning: self.scale_tuning,
+            tuning_cents: self.tuning_cents,
+            attenuation: self.attenuation,
+            sample_mode: self.sample_mode,
+            effective_loop_range: self.effective_loop_range,
+            envelope: self.envelope,
+            envelope_enabled: self.envelope_enabled,
+            ignored_features: self.ignored_features.clone(),
+            warnings: self.warnings.clone(),
+            runtime_zones: self.runtime_zones.clone(),
+            embedded_pcm: self.embedded_pcm.clone(),
+            all_zones: self.all_zones,
+            multi_zone_engine: self.multi_zone_engine,
+            downmix_stereo: self.downmix_stereo,
+            paired_sample: self.paired_sample.clone(),
+        }
     }
 
     fn load_one(
@@ -436,11 +542,6 @@ impl LoadedIr {
         options: &CompileOptions,
         validate_all_sample_payloads: bool,
     ) -> Result<Self, String> {
-        if options.downmix_stereo {
-            return Err(
-                "--downmix-stereo is not implemented; linked/Stereo Zones are rejected".into(),
-            );
-        }
         let root_meta = fs::symlink_metadata(root)
             .map_err(|error| format!("cannot inspect IR directory: {error}"))?;
         if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
@@ -596,9 +697,33 @@ impl LoadedIr {
                     zone.sample_header.source_range[0],
                     zone.sample_header.source_range[1],
                 ]
+            || sample
+                .original_pitch
+                .is_some_and(|pitch| pitch != zone.sample_header.original_pitch)
+            || sample
+                .pitch_correction
+                .is_some_and(|value| value != zone.sample_header.pitch_correction)
         {
             return Err("selected Zone Sample Header does not match the IR Sample record".into());
         }
+        let paired_sample = match sample.sample_type.as_str() {
+            "mono" => None,
+            "left" | "right" if options.downmix_stereo => {
+                Some(resolve_stereo_pair(&sample, &manifest.samples, &root)?)
+            }
+            "left" | "right" => {
+                return Err(format!(
+                    "selected Zone references a {} Stereo Sample; pass --downmix-stereo to pair and downmix it",
+                    sample.sample_type
+                ));
+            }
+            "linked" => {
+                return Err(
+                    "Sample Type 'linked' does not identify a Left/Right Stereo Pair".into(),
+                );
+            }
+            other => return Err(format!("unsupported Sample Type '{other}'")),
+        };
         let start = zone.effective_sample_range[0]
             .checked_sub(sample.source_range[0])
             .ok_or("effective Sample Start precedes the Sample Header")?;
@@ -690,9 +815,6 @@ impl LoadedIr {
                 );
             }
         }
-        if zone.sample_header.sample_type != "mono" {
-            return Err("Stereo/linked Samples are unsupported by the mono Plugin ABI".into());
-        }
         let ignored_generators = zone
             .generator_resolution_inputs
             .iter()
@@ -740,14 +862,22 @@ impl LoadedIr {
         warnings.sort();
         warnings.dedup();
         let effective_frames = zone.effective_sample_range[1] - zone.effective_sample_range[0];
+        let stereo_pair = paired_sample.is_some();
         let runtime_zones = vec![RuntimeZone {
-            sample_index: sample.sample_index,
+            sample_index: paired_sample
+                .as_ref()
+                .map(|pair| sample.sample_index.min(pair.sample_index))
+                .unwrap_or(sample.sample_index),
             pcm_offset_bytes: 0,
-            pcm_bits: sample.pcm_bits,
+            pcm_bits: if stereo_pair { 32 } else { sample.pcm_bits },
             sample_rate: sample.sample_rate,
-            sample_frames: effective_frames,
-            effective_start: 0,
-            effective_end: effective_frames,
+            sample_frames: if stereo_pair {
+                sample.frames
+            } else {
+                effective_frames
+            },
+            effective_start: if stereo_pair { start } else { 0 },
+            effective_end: if stereo_pair { end } else { effective_frames },
             root_key,
             scale_tuning,
             tuning_cents,
@@ -758,6 +888,7 @@ impl LoadedIr {
             loop_range: effective_loop_range.unwrap_or([0, 0]),
             envelope_enabled,
             envelope,
+            stereo_pair,
         }];
         let embedded_pcm = sample_pcm.clone();
         Ok(Self {
@@ -783,6 +914,9 @@ impl LoadedIr {
             runtime_zones,
             embedded_pcm,
             all_zones: false,
+            multi_zone_engine: false,
+            downmix_stereo: options.downmix_stereo,
+            paired_sample,
         })
     }
 }
@@ -794,18 +928,64 @@ fn append_runtime_zone(
     sample_offsets: &mut std::collections::BTreeMap<usize, (u32, IrSampleFile)>,
     runtime_zones: &mut Vec<RuntimeZone>,
 ) -> Result<(), String> {
-    let (offset, stored_sample) = if let Some(value) = sample_offsets.get(&zone.sample.sample_index)
-    {
-        if value.1.sha256 != zone.sample.sha256
-            || value.1.pcm_bits != zone.sample.pcm_bits
-            || value.1.sample_rate != zone.sample.sample_rate
-            || value.1.frames != zone.sample.frames
-            || value.1.source_range != zone.sample.source_range
-            || value.1.sample_type != zone.sample.sample_type
-            || value.1.linked_sample_index != zone.sample.linked_sample_index
-            || value.1.loop_range != zone.sample.loop_range
+    let (storage_key, storage_sample, raw) = if let Some(pair) = &zone.paired_sample {
+        let (left, right) = if zone.sample.sample_type == "left" {
+            (&zone.sample, pair)
+        } else {
+            (pair, &zone.sample)
+        };
+        let storage_key = left.sample_index;
+        let identity = hash_bytes(
+            format!(
+                "sf4-q4.28-stereo-average-v1:{}:{}",
+                left.sha256, right.sha256
+            )
+            .as_bytes(),
+        );
+        let mut storage_sample = left.clone();
+        storage_sample.sample_index = storage_key;
+        storage_sample.sha256 = identity;
+        storage_sample.pcm_bits = 32;
+        storage_sample.sample_type = "downmixed_stereo_q4_28".into();
+        storage_sample.linked_sample_index = 0;
+        storage_sample.original_pitch = left.original_pitch;
+        storage_sample.pitch_correction = left.pitch_correction;
+        let raw = if sample_offsets.contains_key(&storage_key) {
+            Vec::new()
+        } else {
+            downmix_stereo_samples(root, left, right)?
+        };
+        (storage_key, storage_sample, raw)
+    } else {
+        let storage_key = zone.sample.sample_index;
+        let raw = if sample_offsets.contains_key(&storage_key) {
+            Vec::new()
+        } else {
+            let canonical_root = fs::canonicalize(root)
+                .map_err(|error| format!("cannot resolve IR while embedding PCM: {error}"))?;
+            let samples_dir = checked_ir_directory(&canonical_root, "samples")?;
+            let sample_path =
+                checked_sample_path(&canonical_root, &samples_dir, &zone.sample.file)?;
+            if hash_file(&sample_path)? != zone.sample.sha256 {
+                return Err(format!(
+                    "IR Sample {} changed before embedding",
+                    zone.sample.sample_index
+                ));
+            }
+            read_sample_range(root, &zone.sample, 0, zone.sample.frames)?
+        };
+        (storage_key, zone.sample.clone(), raw)
+    };
+    let (offset, stored_sample) = if let Some(value) = sample_offsets.get(&storage_key) {
+        if value.1.sha256 != storage_sample.sha256
+            || value.1.pcm_bits != storage_sample.pcm_bits
+            || value.1.sample_rate != storage_sample.sample_rate
+            || value.1.frames != storage_sample.frames
+            || value.1.source_range != storage_sample.source_range
+            || value.1.sample_type != storage_sample.sample_type
+            || value.1.loop_range != storage_sample.loop_range
         {
-            return Err("one Sample index resolved to inconsistent PCM metadata".into());
+            return Err("one logical Sample resolved to inconsistent PCM metadata".into());
         }
         (value.0, value.1.clone())
     } else {
@@ -816,17 +996,6 @@ fn append_runtime_zone(
         }
         let offset = u32::try_from(sample_storage.len())
             .map_err(|_| "embedded Sample offset exceeds 32-bit Guest addressability")?;
-        let canonical_root = fs::canonicalize(root)
-            .map_err(|error| format!("cannot resolve IR while embedding PCM: {error}"))?;
-        let samples_dir = checked_ir_directory(&canonical_root, "samples")?;
-        let sample_path = checked_sample_path(&canonical_root, &samples_dir, &zone.sample.file)?;
-        if hash_file(&sample_path)? != zone.sample.sha256 {
-            return Err(format!(
-                "IR Sample {} changed before embedding",
-                zone.sample.sample_index
-            ));
-        }
-        let raw = read_sample_range(root, &zone.sample, 0, zone.sample.frames)?;
         let new_total = (sample_storage.len() as u64)
             .checked_add(raw.len() as u64)
             .ok_or("embedded PCM byte count overflow")?;
@@ -834,38 +1003,207 @@ fn append_runtime_zone(
             return Err("unique embedded PCM exceeds the 16 MiB per-Plugin limit".into());
         }
         sample_storage.extend_from_slice(&raw);
-        sample_offsets.insert(zone.sample.sample_index, (offset, zone.sample.clone()));
-        (offset, zone.sample.clone())
+        sample_offsets.insert(storage_key, (offset, storage_sample.clone()));
+        (offset, storage_sample)
     };
     let effective_start = zone.zone.effective_sample_range[0]
-        .checked_sub(stored_sample.source_range[0])
+        .checked_sub(zone.sample.source_range[0])
         .ok_or("effective Sample Start precedes shared PCM storage")?;
     let effective_end = zone.zone.effective_sample_range[1]
-        .checked_sub(stored_sample.source_range[0])
+        .checked_sub(zone.sample.source_range[0])
         .ok_or("effective Sample End precedes shared PCM storage")?;
     if effective_start >= effective_end || effective_end > stored_sample.frames {
         return Err("Zone effective range exceeds shared Sample storage".into());
     }
-    runtime_zones.push(RuntimeZone {
-        sample_index: zone.sample.sample_index,
-        pcm_offset_bytes: offset,
-        pcm_bits: zone.sample.pcm_bits,
-        sample_rate: zone.sample.sample_rate,
-        sample_frames: zone.sample.frames,
-        effective_start,
-        effective_end,
-        root_key: zone.root_key,
-        scale_tuning: zone.scale_tuning,
-        tuning_cents: zone.tuning_cents,
-        attenuation: zone.attenuation,
-        key_range: zone.zone.key_range,
-        velocity_range: zone.zone.velocity_range,
-        sample_mode: zone.sample_mode,
-        loop_range: zone.effective_loop_range.unwrap_or([0, 0]),
-        envelope_enabled: zone.envelope_enabled,
-        envelope: zone.envelope,
-    });
+    let mut runtime_zone = zone.runtime_zones[0].clone();
+    runtime_zone.sample_index = storage_key;
+    runtime_zone.pcm_offset_bytes = offset;
+    runtime_zone.pcm_bits = stored_sample.pcm_bits;
+    runtime_zone.sample_frames = stored_sample.frames;
+    runtime_zone.effective_start = effective_start;
+    runtime_zone.effective_end = effective_end;
+    runtime_zone.stereo_pair = zone.paired_sample.is_some();
+    runtime_zones.push(runtime_zone);
     Ok(())
+}
+
+fn same_stereo_layer_config(left: &RuntimeZone, right: &RuntimeZone) -> bool {
+    left.sample_rate == right.sample_rate
+        && left.sample_frames == right.sample_frames
+        && left.effective_start == right.effective_start
+        && left.effective_end == right.effective_end
+        && left.root_key == right.root_key
+        && left.scale_tuning == right.scale_tuning
+        && left.tuning_cents == right.tuning_cents
+        && left.attenuation == right.attenuation
+        && left.key_range == right.key_range
+        && left.velocity_range == right.velocity_range
+        && left.sample_mode == right.sample_mode
+        && left.loop_range == right.loop_range
+        && left.envelope_enabled == right.envelope_enabled
+        && left.envelope == right.envelope
+}
+
+fn resolve_stereo_pair(
+    sample: &IrSampleFile,
+    samples: &[IrSampleFile],
+    root: &Path,
+) -> Result<IrSampleFile, String> {
+    if !matches!(sample.sample_type.as_str(), "left" | "right") {
+        return Err("Stereo downmix requires a Left or Right Sample Type".into());
+    }
+    let linked_index = usize::from(sample.linked_sample_index);
+    if linked_index == sample.sample_index {
+        return Err(format!(
+            "Stereo Sample {} links to itself",
+            sample.sample_index
+        ));
+    }
+    let linked = samples
+        .iter()
+        .find(|candidate| candidate.sample_index == linked_index)
+        .ok_or_else(|| {
+            format!(
+                "Stereo Sample {} references missing linked Sample {linked_index}",
+                sample.sample_index
+            )
+        })?
+        .clone();
+    let expected_type = if sample.sample_type == "left" {
+        "right"
+    } else {
+        "left"
+    };
+    if linked.sample_type != expected_type
+        || usize::from(linked.linked_sample_index) != sample.sample_index
+    {
+        return Err(format!(
+            "Stereo Samples {} and {} do not form a reciprocal Left/Right Pair",
+            sample.sample_index, linked.sample_index
+        ));
+    }
+    if sample.sample_rate != linked.sample_rate
+        || sample.frames != linked.frames
+        || sample.source_range[1].checked_sub(sample.source_range[0])
+            != linked.source_range[1].checked_sub(linked.source_range[0])
+        || sample.loop_range != linked.loop_range
+    {
+        return Err(format!(
+            "Stereo Pair {} / {} disagrees in Sample Rate, Source Range, Length, or Loop Range",
+            sample.sample_index, linked.sample_index
+        ));
+    }
+    let sample_pitch = sample.original_pitch.ok_or_else(|| {
+        "legacy IR does not preserve linked Sample Root Key; re-extract for strict Stereo Pair validation".to_owned()
+    })?;
+    let linked_pitch = linked.original_pitch.ok_or_else(|| {
+        "legacy IR does not preserve linked Sample Root Key; re-extract for strict Stereo Pair validation".to_owned()
+    })?;
+    let sample_correction = sample.pitch_correction.ok_or_else(|| {
+        "legacy IR does not preserve linked Sample Pitch Correction; re-extract for strict Stereo Pair validation".to_owned()
+    })?;
+    let linked_correction = linked.pitch_correction.ok_or_else(|| {
+        "legacy IR does not preserve linked Sample Pitch Correction; re-extract for strict Stereo Pair validation".to_owned()
+    })?;
+    if sample_pitch != linked_pitch || sample_correction != linked_correction {
+        return Err(format!(
+            "Stereo Pair {} / {} disagrees in Original Pitch or Pitch Correction",
+            sample.sample_index, linked.sample_index
+        ));
+    }
+    if !matches!(sample.pcm_bits, 16 | 24) || !matches!(linked.pcm_bits, 16 | 24) {
+        return Err("Stereo Pair PCM must be 16-bit or 24-bit".into());
+    }
+    let samples_dir = checked_ir_directory(root, "samples")?;
+    for item in [sample, &linked] {
+        let path = checked_sample_path(root, &samples_dir, &item.file)?;
+        if hash_file(&path)? != item.sha256 {
+            return Err(format!(
+                "Stereo Pair Sample {} SHA-256 mismatch",
+                item.sample_index
+            ));
+        }
+        validate_wav_header(&path, item)?;
+    }
+    Ok(linked)
+}
+
+fn downmix_stereo_samples(
+    root: &Path,
+    first: &IrSampleFile,
+    second: &IrSampleFile,
+) -> Result<Vec<u8>, String> {
+    let (left, right) = if first.sample_type == "left" && second.sample_type == "right" {
+        (first, second)
+    } else if second.sample_type == "left" && first.sample_type == "right" {
+        (second, first)
+    } else {
+        return Err("downmix requires one Left and one Right Sample".into());
+    };
+    let samples_dir = checked_ir_directory(root, "samples")?;
+    for sample in [left, right] {
+        let path = checked_sample_path(root, &samples_dir, &sample.file)?;
+        if hash_file(&path)? != sample.sha256 {
+            return Err(format!(
+                "Stereo Pair Sample {} changed before downmix",
+                sample.sample_index
+            ));
+        }
+    }
+    let left_bytes = read_sample_range(root, left, 0, left.frames)?;
+    let right_bytes = read_sample_range(root, right, 0, right.frames)?;
+    let left_values = decode_source_pcm_q28(&left_bytes, left.pcm_bits)?;
+    let right_values = decode_source_pcm_q28(&right_bytes, right.pcm_bits)?;
+    if left_values.len() != right_values.len() {
+        return Err("Stereo Pair PCM lengths differ during downmix".into());
+    }
+    let mut output = Vec::with_capacity(left_values.len() * 4);
+    for (left, right) in left_values.into_iter().zip(right_values) {
+        let average = divide_ties_even_i128(i128::from(left) + i128::from(right), 2);
+        let average = i32::try_from(average).map_err(|_| "Q4.28 downmix overflow")?;
+        output.extend_from_slice(&average.to_le_bytes());
+    }
+    Ok(output)
+}
+
+fn decode_source_pcm_q28(bytes: &[u8], bits: u8) -> Result<Vec<i32>, String> {
+    let mut output = Vec::new();
+    match bits {
+        16 if bytes.len() % 2 == 0 => {
+            output.reserve(bytes.len() / 2);
+            for value in bytes.chunks_exact(2) {
+                let value = i16::from_le_bytes([value[0], value[1]]) as i32;
+                output.push(value << 13);
+            }
+        }
+        24 if bytes.len() % 3 == 0 => {
+            output.reserve(bytes.len() / 3);
+            for value in bytes.chunks_exact(3) {
+                let raw =
+                    i32::from(value[0]) | (i32::from(value[1]) << 8) | (i32::from(value[2]) << 16);
+                // Convert the 24-bit two's-complement value to i32 without
+                // overflowing during sign extension in debug builds.
+                let signed = ((raw as u32) << 8) as i32 >> 8;
+                output.push(signed << 5);
+            }
+        }
+        _ => return Err("Stereo Pair PCM has an invalid 16/24-bit byte length".into()),
+    }
+    Ok(output)
+}
+
+fn divide_ties_even_i128(value: i128, divisor: i128) -> i128 {
+    let quotient = value / divisor;
+    let remainder = value % divisor;
+    if remainder == 0 {
+        return quotient;
+    }
+    let magnitude = remainder.abs() * 2;
+    if magnitude < divisor || (magnitude == divisor && quotient % 2 == 0) {
+        quotient
+    } else {
+        quotient + value.signum()
+    }
 }
 
 pub fn plan(root: &Path, options: &CompileOptions) -> Result<CompilePlan, String> {
@@ -958,7 +1296,7 @@ fn make_plan(
         zone_index: loaded.zone_index,
         sample_sha256: &loaded.sample.sha256,
         instrument_document_sha256: &loaded.instruments_document_sha256,
-        playback_engine_version: if loaded.all_zones {
+        playback_engine_version: if loaded.multi_zone_engine {
             "sf4-multizone-engine-1"
         } else {
             ENGINE_VERSION
@@ -967,17 +1305,18 @@ fn make_plan(
         guest_source_sha256: &guest_source_sha256,
         rustc_version,
         target,
-        approximation_mode: if loaded.all_zones {
+        approximation_mode: if loaded.multi_zone_engine {
             "sf4-multizone-engine-1-explicit-approximation"
         } else {
             "sf4-zone-engine-1-explicit-approximation"
         },
         ignore_loop: options.ignore_loop,
+        downmix_stereo: options.downmix_stereo,
         abi_version: ABI_VERSION,
     };
     let bytes = serde_json::to_vec(&identity_input).map_err(|error| error.to_string())?;
     let mut build_identity = hash_bytes(&bytes);
-    if loaded.all_zones {
+    if loaded.multi_zone_engine {
         let zone_hash = hash_bytes(
             &serde_json::to_vec(&loaded.runtime_zones).map_err(|error| error.to_string())?,
         );
@@ -997,6 +1336,28 @@ fn make_plan(
         .map(|zone| zone.sample_index)
         .collect::<BTreeSet<_>>()
         .len();
+    let stereo_pair_count = loaded
+        .runtime_zones
+        .iter()
+        .filter(|zone| zone.stereo_pair)
+        .count();
+    let mut unique_source_samples = BTreeSet::new();
+    let mut mono_samples = BTreeSet::new();
+    for zone in &loaded.runtime_zones {
+        if zone.stereo_pair {
+            unique_source_samples.insert(zone.sample_index);
+            let left = loaded
+                .manifest
+                .samples
+                .iter()
+                .find(|sample| sample.sample_index == zone.sample_index)
+                .ok_or("downmixed Pair left Sample is missing from Manifest")?;
+            unique_source_samples.insert(usize::from(left.linked_sample_index));
+        } else {
+            unique_source_samples.insert(zone.sample_index);
+            mono_samples.insert(zone.sample_index);
+        }
+    }
     let plan_zones = if loaded.all_zones {
         loaded.selection.zones.iter().collect::<Vec<_>>()
     } else {
@@ -1060,6 +1421,19 @@ fn make_plan(
             })
             .collect(),
         embedded_unique_samples: unique_sample_count,
+        stereo_pair_count,
+        mono_sample_count: mono_samples.len(),
+        unique_pcm_sample_count: unique_source_samples.len(),
+        logical_layer_count: loaded.runtime_zones.len(),
+        downmix_method: if loaded.downmix_stereo {
+            if stereo_pair_count == 0 {
+                "requested_but_no_stereo_pair_selected".into()
+            } else {
+                "q4_28_left_plus_right_divided_by_two_ties_even".into()
+            }
+        } else {
+            "none".into()
+        },
         max_simultaneous_layers,
         all_zones: loaded.all_zones,
         zone_ranges: loaded
@@ -1246,6 +1620,8 @@ fn build_bundle(
             .map(|zone| zone.sample_index)
             .collect::<BTreeSet<_>>()
             .len(),
+        stereo_pair_count: plan.stereo_pair_count,
+        downmix_method: plan.downmix_method.clone(),
         selection_kind: loaded.selection.kind.clone(),
         selection_name: loaded.selection.name.clone(),
         selection_bank: loaded.selection.bank,
@@ -1253,7 +1629,7 @@ fn build_bundle(
         selected_percussion_note: loaded.selected_percussion_note,
         sample_index: loaded.sample.sample_index,
         sample_sha256: loaded.sample.sha256.clone(),
-        playback_engine_version: if loaded.all_zones {
+        playback_engine_version: if loaded.multi_zone_engine {
             "sf4-multizone-engine-1"
         } else {
             ENGINE_VERSION
@@ -1262,7 +1638,7 @@ fn build_bundle(
         abi_version: ABI_VERSION,
         target: "wasm32-unknown-unknown".into(),
         rustc_version: rustc_version.to_owned(),
-        approximation_mode: if loaded.all_zones {
+        approximation_mode: if loaded.multi_zone_engine {
             "sf4-multizone-engine-1-explicit-approximation"
         } else {
             "sf4-zone-engine-1-explicit-approximation"
@@ -1287,13 +1663,13 @@ fn build_bundle(
 }
 
 fn write_guest_data(loaded: &LoadedIr, source_dir: &Path) -> Result<(), String> {
-    let pcm = if loaded.all_zones {
+    let pcm = if loaded.multi_zone_engine {
         &loaded.embedded_pcm
     } else {
         &loaded.sample_pcm
     };
     write_new(source_dir.join("sample.raw"), pcm)?;
-    let zones = if loaded.all_zones {
+    let zones = if loaded.multi_zone_engine {
         loaded
             .runtime_zones
             .iter()
@@ -1354,7 +1730,7 @@ fn write_guest_data(loaded: &LoadedIr, source_dir: &Path) -> Result<(), String> 
         loaded.envelope[3],
         loaded.envelope[4],
         loaded.envelope[5],
-        loaded.all_zones,
+        loaded.multi_zone_engine,
         zones,
     );
     write_new(source_dir.join("embedded.rs"), constants.as_bytes())
@@ -1856,6 +2232,8 @@ mod tests {
             linked_sample_index: 0,
             source_range: [0, pcm.len() as u32],
             loop_range: [0, pcm.len() as u32],
+            original_pitch: Some(69),
+            pitch_correction: Some(0),
         };
         let manifest = IrManifest {
             ir_schema_version: 1,
@@ -1908,6 +2286,577 @@ mod tests {
         )
         .map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    fn synthetic_stereo_ir(root: &Path, left: &[i16], right: &[i16], both_zone_records: bool) {
+        assert_eq!(left.len(), right.len());
+        synthetic_ir(root, left).unwrap();
+        let samples_dir = root.join("samples");
+        let right_path = samples_dir.join("sample-00001.wav");
+        let right_data = right
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let mut right_wav = Vec::new();
+        right_wav.extend_from_slice(b"RIFF");
+        right_wav.extend_from_slice(&(36_u32 + right_data.len() as u32).to_le_bytes());
+        right_wav.extend_from_slice(b"WAVEfmt ");
+        right_wav.extend_from_slice(&16_u32.to_le_bytes());
+        right_wav.extend_from_slice(&1_u16.to_le_bytes());
+        right_wav.extend_from_slice(&1_u16.to_le_bytes());
+        right_wav.extend_from_slice(&48_000_u32.to_le_bytes());
+        right_wav.extend_from_slice(&96_000_u32.to_le_bytes());
+        right_wav.extend_from_slice(&2_u16.to_le_bytes());
+        right_wav.extend_from_slice(&16_u16.to_le_bytes());
+        right_wav.extend_from_slice(b"data");
+        right_wav.extend_from_slice(&(right_data.len() as u32).to_le_bytes());
+        right_wav.extend_from_slice(&right_data);
+        fs::write(&right_path, &right_wav).unwrap();
+
+        for name in ["manifest.json", "instruments.json"] {
+            let path = root.join(name);
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            if name == "manifest.json" {
+                let mut left_file = document["samples"][0].clone();
+                left_file["sample_type"] = serde_json::json!("left");
+                left_file["linked_sample_index"] = serde_json::json!(1);
+                let mut right_file = left_file.clone();
+                right_file["sample_index"] = serde_json::json!(1);
+                right_file["file"] = serde_json::json!("samples/sample-00001.wav");
+                right_file["sha256"] = serde_json::json!(hash_bytes(&right_wav));
+                right_file["sample_type"] = serde_json::json!("right");
+                right_file["linked_sample_index"] = serde_json::json!(0);
+                right_file["source_range"] = serde_json::json!([left.len(), left.len() * 2]);
+                document["samples"] = serde_json::json!([left_file.clone(), right_file]);
+                document["source"]["sample_count"] = serde_json::json!(2);
+            }
+            let zones = document["selections"][0]["zones"].as_array_mut().unwrap();
+            zones[0]["sample_header"]["sample_type"] = serde_json::json!("left");
+            zones[0]["sample_header"]["linked_sample_index"] = serde_json::json!(1);
+            if both_zone_records {
+                let mut right_zone = zones[0].clone();
+                right_zone["sample_index"] = serde_json::json!(1);
+                right_zone["sample_header"]["name"] = serde_json::json!("synthetic-right");
+                right_zone["sample_header"]["sample_type"] = serde_json::json!("right");
+                right_zone["sample_header"]["linked_sample_index"] = serde_json::json!(0);
+                right_zone["sample_header"]["source_range"] =
+                    serde_json::json!([left.len(), left.len() * 2]);
+                right_zone["sample_header"]["loop_range"] = serde_json::json!([0, right.len()]);
+                right_zone["effective_sample_range"] =
+                    serde_json::json!([left.len(), left.len() * 2]);
+                zones.push(right_zone);
+            }
+            fs::write(path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn stereo_downmix_is_one_q4_28_layer_and_validates_linked_pairs_in_host() {
+        let host = std::env::var("SF2_FUNCTONE_BIN");
+        let source = TempDir::new().unwrap();
+        let left = [1000, -1000, 30_000, -30_000];
+        synthetic_stereo_ir(source.path(), &left, &left, true);
+        let options = CompileOptions {
+            selection_index: None,
+            zone_index: None,
+            all_zones: true,
+            approximate: true,
+            ignore_loop: false,
+            downmix_stereo: true,
+        };
+        let report = plan(source.path(), &options).unwrap();
+        assert_eq!(report.zone_count, 1);
+        assert_eq!(report.logical_layer_count, 1);
+        assert_eq!(report.stereo_pair_count, 1);
+        assert_eq!(report.mono_sample_count, 0);
+        assert_eq!(report.unique_pcm_sample_count, 2);
+        assert_eq!(report.embedded_unique_samples, 1);
+        assert_eq!(report.embedded_pcm_bytes, u64::from(left.len() as u32) * 4);
+        assert_eq!(
+            report.downmix_method,
+            "q4_28_left_plus_right_divided_by_two_ties_even"
+        );
+        let no_downmix = CompileOptions {
+            downmix_stereo: false,
+            all_zones: false,
+            zone_index: Some(0),
+            ..options.clone()
+        };
+        let no_downmix_error = LoadedIr::load(source.path(), &no_downmix).err().unwrap();
+        assert!(
+            no_downmix_error.contains("pass --downmix-stereo"),
+            "{no_downmix_error}"
+        );
+
+        let Ok(host) = host else {
+            return;
+        };
+        let downmixed = compile(
+            source.path(),
+            &source.path().join("stereo-downmix"),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(downmixed.plan.plugin_id, report.plugin_id);
+        let render = |bundle: &Path, name: &str| {
+            let output_path = source.path().join(name);
+            let result = Command::new(&host)
+                .args(["plugin", "test"])
+                .arg(bundle)
+                .args([
+                    "--sample-rate",
+                    "48000",
+                    "--frames",
+                    "4",
+                    "--frequency",
+                    "440",
+                    "--velocity",
+                    "1",
+                    "--seed",
+                    "19",
+                    "-o",
+                ])
+                .arg(&output_path)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            fs::read(output_path).unwrap()
+        };
+        let same_wav = render(&downmixed.output, "pair-same.wav");
+        let mono_source = TempDir::new().unwrap();
+        synthetic_ir(mono_source.path(), &left).unwrap();
+        let mono = compile(
+            mono_source.path(),
+            &mono_source.path().join("mono"),
+            &CompileOptions {
+                selection_index: None,
+                zone_index: Some(0),
+                all_zones: false,
+                approximate: true,
+                ignore_loop: false,
+                downmix_stereo: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(same_wav, render(&mono.output, "pair-same-reference.wav"));
+
+        let inverse_source = TempDir::new().unwrap();
+        let inverse = left.map(|value| -value);
+        synthetic_stereo_ir(inverse_source.path(), &left, &inverse, false);
+        let inverse_bundle = compile(
+            inverse_source.path(),
+            &inverse_source.path().join("inverse"),
+            &CompileOptions {
+                selection_index: None,
+                zone_index: None,
+                all_zones: false,
+                approximate: true,
+                ignore_loop: false,
+                downmix_stereo: true,
+            },
+        )
+        .unwrap();
+        let inverse_wav = render(&inverse_bundle.output, "pair-inverse.wav");
+        assert!(inverse_wav[44..].iter().all(|byte| *byte == 0));
+
+        let half_source = TempDir::new().unwrap();
+        synthetic_stereo_ir(half_source.path(), &left, &[0; 4], false);
+        let half = compile(
+            half_source.path(),
+            &half_source.path().join("half"),
+            &CompileOptions {
+                selection_index: None,
+                zone_index: None,
+                all_zones: false,
+                approximate: true,
+                ignore_loop: false,
+                downmix_stereo: true,
+            },
+        )
+        .unwrap();
+        let half_wav = render(&half.output, "pair-half.wav");
+        let half_mono = TempDir::new().unwrap();
+        synthetic_ir(half_mono.path(), &[500, -500, 15_000, -15_000]).unwrap();
+        let half_reference = compile(
+            half_mono.path(),
+            &half_mono.path().join("mono-half"),
+            &CompileOptions {
+                selection_index: None,
+                zone_index: Some(0),
+                all_zones: false,
+                approximate: true,
+                ignore_loop: false,
+                downmix_stereo: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            half_wav,
+            render(&half_reference.output, "pair-half-reference.wav")
+        );
+
+        let broken_source = TempDir::new().unwrap();
+        synthetic_stereo_ir(broken_source.path(), &left, &left, false);
+        let manifest_path = broken_source.path().join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["samples"][1]["linked_sample_index"] = serde_json::json!(1);
+        fs::write(manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        assert!(plan(broken_source.path(), &options)
+            .unwrap_err()
+            .contains("reciprocal Left/Right Pair"));
+
+        let self_link_source = TempDir::new().unwrap();
+        synthetic_stereo_ir(self_link_source.path(), &left, &left, false);
+        for relative in ["manifest.json", "instruments.json"] {
+            let path = self_link_source.path().join(relative);
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            if relative == "manifest.json" {
+                document["samples"][0]["linked_sample_index"] = serde_json::json!(0);
+            }
+            document["selections"][0]["zones"][0]["sample_header"]["linked_sample_index"] =
+                serde_json::json!(0);
+            fs::write(path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+        }
+        let self_link_error = plan(self_link_source.path(), &options).unwrap_err();
+        assert!(
+            self_link_error.contains("links to itself"),
+            "{self_link_error}"
+        );
+
+        let zone_mismatch_source = TempDir::new().unwrap();
+        synthetic_stereo_ir(zone_mismatch_source.path(), &left, &left, true);
+        for relative in ["manifest.json", "instruments.json"] {
+            let path = zone_mismatch_source.path().join(relative);
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            document["selections"][0]["zones"][1]["key_range"] = serde_json::json!([50, 52]);
+            fs::write(path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+        }
+        assert!(plan(zone_mismatch_source.path(), &options)
+            .unwrap_err()
+            .contains("none has matching Key/Velocity range"));
+
+        for (label, field, value) in [
+            ("rate", "sample_rate", serde_json::json!(44_100)),
+            ("root", "original_pitch", serde_json::json!(50)),
+            ("loop", "loop_range", serde_json::json!([0, 3])),
+        ] {
+            let invalid = TempDir::new().unwrap();
+            synthetic_stereo_ir(invalid.path(), &left, &left, false);
+            let manifest_path = invalid.path().join("manifest.json");
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+            manifest["samples"][1][field] = value;
+            fs::write(manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+            let error = plan(invalid.path(), &options).unwrap_err();
+            assert!(!error.is_empty(), "{label} mismatch was silently accepted");
+        }
+    }
+
+    #[test]
+    fn host_renders_two_layers_with_independent_loop_and_envelope_settings() {
+        let Ok(host) = std::env::var("SF2_FUNCTONE_BIN") else {
+            return;
+        };
+        let host = Path::new(&host);
+        let temporary = TempDir::new().unwrap();
+        let store = temporary.path().join("store");
+        fs::create_dir(&store).unwrap();
+        let make_ir = |path: &Path, alter_second: bool| {
+            fs::create_dir(path).unwrap();
+            synthetic_ir(path, &[3000, -2200, 1400, -900, 500, -200, 100, -50]).unwrap();
+            for relative in ["manifest.json", "instruments.json"] {
+                let file = path.join(relative);
+                let mut document: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                let first = document["selections"][0]["zones"][0].clone();
+                let mut continuous = first.clone();
+                continuous["effective_loop_range"] = serde_json::json!([1, 6]);
+                continuous["instrument_local_generators"] = serde_json::json!([
+                    {"operator": 54, "amount": {"kind":"signed", "value":1}}
+                ]);
+                let mut until_release = first;
+                until_release["effective_loop_range"] = serde_json::json!([2, 5]);
+                let mut generators = vec![serde_json::json!({
+                    "operator":54,"amount":{"kind":"signed","value":3}
+                })];
+                for (operator, value) in [
+                    (33, -12_000),
+                    (34, -6_000),
+                    (35, -12_000),
+                    (36, -12_000),
+                    (37, 600),
+                    (38, -6_000),
+                    (52, 75),
+                    (48, 120),
+                ] {
+                    generators.push(serde_json::json!({
+                        "operator":operator,"amount":{"kind":"signed","value":value}
+                    }));
+                }
+                if alter_second {
+                    generators.retain(|generator| generator["operator"] != 34);
+                    generators.push(serde_json::json!({
+                        "operator":34,"amount":{"kind":"signed","value":-3_000}
+                    }));
+                    until_release["effective_loop_range"] = serde_json::json!([1, 4]);
+                }
+                until_release["instrument_local_generators"] = serde_json::json!(generators);
+                document["selections"][0]["zones"] = serde_json::json!([continuous, until_release]);
+                fs::write(file, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+            }
+        };
+        let options = CompileOptions {
+            selection_index: None,
+            zone_index: None,
+            all_zones: true,
+            approximate: true,
+            ignore_loop: false,
+            downmix_stereo: false,
+        };
+        let render = |ir_path: &Path, name: &str| {
+            let bundle = temporary.path().join(format!("bundle-{name}"));
+            let compiled = compile(ir_path, &bundle, &options).unwrap();
+            assert_eq!(compiled.plan.zone_count, 2);
+            assert_eq!(compiled.plan.logical_layer_count, 2);
+            assert_eq!(compiled.plan.embedded_unique_samples, 1);
+            assert_eq!(compiled.plan.max_simultaneous_layers, 2);
+            assert_eq!(
+                compiled.plan.loop_modes,
+                ["continuous_loop", "loop_until_release"]
+            );
+            assert!(compiled.plan.zone_ranges[1].envelope_enabled);
+            let output = temporary.path().join(format!("{name}.wav"));
+            let command = Command::new(host)
+                .args(["plugin", "test"])
+                .arg(&compiled.output)
+                .args([
+                    "--sample-rate",
+                    "48000",
+                    "--frames",
+                    "4096",
+                    "--frequency",
+                    "440",
+                    "--velocity",
+                    "1",
+                    "--seed",
+                    "73",
+                    "-o",
+                ])
+                .arg(&output)
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .output()
+                .unwrap();
+            assert!(
+                command.status.success(),
+                "{}",
+                String::from_utf8_lossy(&command.stderr)
+            );
+            let first_hash = hash_file(&output).unwrap();
+            let repeat = temporary.path().join(format!("{name}-repeat.wav"));
+            assert!(Command::new(host)
+                .args(["plugin", "test"])
+                .arg(&compiled.output)
+                .args([
+                    "--sample-rate",
+                    "48000",
+                    "--frames",
+                    "4096",
+                    "--frequency",
+                    "440",
+                    "--velocity",
+                    "1",
+                    "--seed",
+                    "73",
+                    "-o"
+                ])
+                .arg(&repeat)
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .status()
+                .unwrap()
+                .success());
+            assert_eq!(first_hash, hash_file(&repeat).unwrap());
+            let plugin_manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(compiled.output.join("plugin.json")).unwrap())
+                    .unwrap();
+            let mut project: serde_json::Value =
+                serde_json::from_str(include_str!("../examples/one-shot-project.template.json"))
+                    .unwrap();
+            let parameters = project["graphs"]["plugin_voice"]["nodes"]["plugin"]["parameters"]
+                .as_object_mut()
+                .unwrap();
+            for (key, value) in [
+                ("plugin_id", serde_json::json!(compiled.plan.plugin_id)),
+                (
+                    "plugin_version",
+                    serde_json::json!(plugin_manifest["plugin_version"]),
+                ),
+                (
+                    "module_sha256",
+                    serde_json::json!(plugin_manifest["sha256"]),
+                ),
+            ] {
+                parameters.insert(
+                    key.into(),
+                    serde_json::json!({"kind":"literal","value":value}),
+                );
+            }
+            let voice = &mut project["graphs"]["plugin_voice"];
+            let plugin_node = voice["nodes"]["plugin"].clone();
+            voice["nodes"] = serde_json::json!({"plugin":plugin_node});
+            voice["outputs"]["audio"]["source"]["node"] = serde_json::json!("plugin");
+            project["sequences"]["plugin_notes"] = serde_json::json!({
+                "length":"1/120",
+                "notes":[{"id":"multi-zone-note","start":"0/1","duration":"1/120","gate":"1/240","pitch":{"kind":"degree","value":"69"},"amplitude":1.0}]
+            });
+            project["graphs"]["main"]["nodes"]["voice"]["voice"]["arguments"]
+                ["envelope_attack_frames"] = serde_json::json!({"kind":"literal","value":"1"});
+            project["graphs"]["main"]["nodes"]["voice"]["voice"]["arguments"]
+                ["envelope_release_frames"] = serde_json::json!({"kind":"literal","value":"100"});
+            let project_path = temporary.path().join(format!("{name}.json"));
+            fs::write(&project_path, serde_json::to_vec_pretty(&project).unwrap()).unwrap();
+            let explicit = format!("{}={}", compiled.plan.plugin_id, compiled.output.display());
+            let project_output = temporary.path().join(format!("{name}-project.wav"));
+            let render_project = |output_path: &Path| {
+                let result = Command::new(host)
+                    .args(["project", "render"])
+                    .arg(&project_path)
+                    .args(["--plugin-bundle", &explicit, "-o"])
+                    .arg(output_path)
+                    .env("FUNCTONE_PLUGIN_DIR", &store)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            };
+            let validate = Command::new(host)
+                .args(["project", "validate"])
+                .arg(&project_path)
+                .args(["--plugin-bundle", &explicit])
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .output()
+                .unwrap();
+            assert!(
+                validate.status.success(),
+                "{}",
+                String::from_utf8_lossy(&validate.stderr)
+            );
+            render_project(&project_output);
+            let project_repeat = temporary.path().join(format!("{name}-project-repeat.wav"));
+            render_project(&project_repeat);
+            assert_eq!(
+                hash_file(&project_output).unwrap(),
+                hash_file(&project_repeat).unwrap()
+            );
+            let range = temporary.path().join(format!("{name}-project-range.wav"));
+            let exact = Command::new(host)
+                .args(["project", "render"])
+                .arg(&project_path)
+                .args(["--plugin-bundle", &explicit, "--range", "0f:16f", "-o"])
+                .arg(&range)
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .output()
+                .unwrap();
+            assert!(
+                exact.status.success(),
+                "{}",
+                String::from_utf8_lossy(&exact.stderr)
+            );
+            let full = fs::read(&project_output).unwrap();
+            let ranged = fs::read(&range).unwrap();
+            assert_eq!(&full[44..44 + 16 * 3], &ranged[44..]);
+            let node_path = temporary.path().join(format!("{name}-project-node.wav"));
+            let node = Command::new(host)
+                .args(["project", "render"])
+                .arg(&project_path)
+                .args([
+                    "--plugin-bundle",
+                    &explicit,
+                    "--node",
+                    "voice",
+                    "--port",
+                    "audio",
+                    "-o",
+                ])
+                .arg(&node_path)
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .output()
+                .unwrap();
+            assert!(
+                node.status.success(),
+                "{}",
+                String::from_utf8_lossy(&node.stderr)
+            );
+            assert_eq!(
+                hash_file(&project_output).unwrap(),
+                hash_file(&node_path).unwrap()
+            );
+            let stem_request = temporary.path().join(format!("{name}-stems.json"));
+            fs::write(&stem_request, r#"{"stem_request_version":1,"graph_id":"main","stems":[{"id":"voice","node_id":"voice","port_id":"audio"}]}"#).unwrap();
+            let stem_dir = temporary.path().join(format!("{name}-stems"));
+            let stem = Command::new(host)
+                .args(["stems", "render"])
+                .arg(&project_path)
+                .args(["--request"])
+                .arg(&stem_request)
+                .args(["--output-dir"])
+                .arg(&stem_dir)
+                .args(["--plugin-bundle", &explicit])
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .output()
+                .unwrap();
+            assert!(
+                stem.status.success(),
+                "{}",
+                String::from_utf8_lossy(&stem.stderr)
+            );
+            assert_eq!(
+                hash_file(&project_output).unwrap(),
+                hash_file(&stem_dir.join("voice.wav")).unwrap()
+            );
+            fs::read(output).unwrap()
+        };
+
+        let first_ir = temporary.path().join("multi-ir-a");
+        make_ir(&first_ir, false);
+        let first = render(&first_ir, "different-loop-envelope-a");
+        let second_ir = temporary.path().join("multi-ir-b");
+        make_ir(&second_ir, true);
+        let second = render(&second_ir, "different-loop-envelope-b");
+        assert_ne!(hash_bytes(&first), hash_bytes(&second));
+        assert!(first[44..].iter().any(|byte| *byte != 0));
+    }
+
+    #[test]
+    fn pcm24_stereo_downmix_sign_extends_and_rounds_ties_to_even() {
+        let pcm24 = |values: &[i32]| {
+            values
+                .iter()
+                .flat_map(|value| {
+                    let value = *value as u32;
+                    [value as u8, (value >> 8) as u8, (value >> 16) as u8]
+                })
+                .collect::<Vec<_>>()
+        };
+        let values = decode_source_pcm_q28(&pcm24(&[-8_388_608, -1, 0, 1, 8_388_607]), 24).unwrap();
+        assert_eq!(values, [-268_435_456, -32, 0, 32, 268_435_424]);
+
+        // Half-way Q4.28 integer averages round to the nearest even integer,
+        // symmetrically for negative samples.
+        assert_eq!(divide_ties_even_i128(3, 2), 2);
+        assert_eq!(divide_ties_even_i128(5, 2), 2);
+        assert_eq!(divide_ties_even_i128(-3, 2), -2);
+        assert_eq!(divide_ties_even_i128(-5, 2), -2);
     }
 
     #[test]
@@ -2135,10 +3084,9 @@ mod tests {
             all_zones: false,
             ..all_zones.clone()
         };
-        assert!(LoadedIr::load(source.path(), &downmix)
-            .err()
-            .unwrap()
-            .contains("--downmix-stereo is not implemented"));
+        let mono_downmix_plan = plan(source.path(), &downmix).unwrap();
+        assert_eq!(mono_downmix_plan.stereo_pair_count, 0);
+        assert_eq!(mono_downmix_plan.logical_layer_count, 1);
 
         let Ok(host) = std::env::var("SF2_FUNCTONE_BIN") else {
             return;

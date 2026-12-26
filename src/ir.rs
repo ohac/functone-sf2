@@ -134,4 +134,11 @@ pub struct SampleFile {
     pub linked_sample_index: u16,
     pub source_range: [u32; 2],
     pub loop_range: [u32; 2],
+    /// Optional Sample Header pitch metadata added without changing IR v1's
+    /// required fields. Older IR bundles omit these values and cannot be
+    /// used for strict linked-stereo downmix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_pitch: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_correction: Option<i8>,
 }

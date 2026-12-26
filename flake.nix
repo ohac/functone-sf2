@@ -57,17 +57,18 @@
       registryBuilderFor = system: args:
         let pkgs = pkgsFor.${system};
         in import ./nix/mk-plugin-registry.nix (args // { inherit pkgs; });
-      syntheticSoundFontFor = system: variant: multizone:
+      syntheticSoundFontFor = system: variant: multizone: stereo:
         let pkgs = pkgsFor.${system};
         in pkgs.runCommand "sf3-synthetic-drum.sf2" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-          python3 ${./scripts/generate-synthetic-sf2.py} "$out" ${if variant then "--variant" else ""} ${if multizone then "--multizone" else ""}
+          python3 ${./scripts/generate-synthetic-sf2.py} "$out" ${if variant then "--variant" else ""} ${if multizone then "--multizone" else ""} ${if stereo then "--stereo" else ""}
         '';
       reproducibilityCheckFor = system:
         let
           pkgs = pkgsFor.${system};
-          soundfont = syntheticSoundFontFor system false false;
-          changedSoundfont = syntheticSoundFontFor system true false;
-          multiZoneSoundfont = syntheticSoundFontFor system false true;
+          soundfont = syntheticSoundFontFor system false false false;
+          changedSoundfont = syntheticSoundFontFor system true false false;
+          multiZoneSoundfont = syntheticSoundFontFor system false true false;
+          stereoSoundfont = syntheticSoundFontFor system false true true;
           first = pluginBuilderFor system {
             inherit soundfont;
             drums = [ 51 51 ];
@@ -99,12 +100,27 @@
             ignoreLoop = true;
             name = "sf3-fixture-plugin-setting-change";
           };
+          changedDownmixSetting = pluginBuilderFor system {
+            inherit soundfont;
+            drums = [ 51 ];
+            approximate = true;
+            downmixStereo = true;
+            name = "sf4-fixture-downmix-option-change";
+          };
           multiZone = pluginBuilderFor system {
             soundfont = multiZoneSoundfont;
             drums = [ 51 ];
             approximate = true;
             allZones = true;
             name = "sf4-fixture-multizone";
+          };
+          stereoDownmix = pluginBuilderFor system {
+            soundfont = stereoSoundfont;
+            drums = [ 51 ];
+            approximate = true;
+            allZones = true;
+            downmixStereo = true;
+            name = "sf4-fixture-stereo-downmix";
           };
           registry = registryBuilderFor system {
             bundles = [ first ];
@@ -114,19 +130,32 @@
             bundles = [ multiZone ];
             name = "sf4-fixture-registry.json";
           };
+          stereoRegistry = registryBuilderFor system {
+            bundles = [ stereoDownmix ];
+            name = "sf4-stereo-registry.json";
+          };
         in {
-          inherit first second changedNote changedPcm changedSetting multiZone registry multiZoneRegistry;
+          inherit first second changedNote changedPcm changedSetting changedDownmixSetting multiZone registry multiZoneRegistry stereoDownmix stereoRegistry;
           reproducibility = pkgs.runCommand "sf3-plugin-reproducibility" { nativeBuildInputs = [ pkgs.coreutils pkgs.python3 ]; } ''
             for file in plugin.json module.wasm provenance.json; do
               cmp --silent "${first}/bundle/$file" "${second}/bundle/$file"
               sha256sum "${first}/bundle/$file" >> "$out"
             done
-            python3 -c 'import hashlib,json,sys; basep=sys.argv[1]; base=json.load(open(basep)); baseh=hashlib.sha256(open(basep,"rb").read()).hexdigest(); others=[(p,json.load(open(p))) for p in sys.argv[2:]]; assert all(x["plugin_id"] != base["plugin_id"] and hashlib.sha256(open(p,"rb").read()).hexdigest() != baseh for p,x in others); assert json.load(open(sys.argv[3]))["sha256"] != base["sha256"]' \
-              "${first}/bundle/plugin.json" "${changedNote}/bundle/plugin.json" "${changedPcm}/bundle/plugin.json" "${changedSetting}/bundle/plugin.json"
+            python3 -c 'import hashlib,json,sys; basep=sys.argv[1]; base=json.load(open(basep)); baseh=hashlib.sha256(open(basep,"rb").read()).hexdigest(); others=[(p,json.load(open(p))) for p in sys.argv[2:]]; assert all(x["plugin_id"] != base["plugin_id"] and hashlib.sha256(open(p,"rb").read()).hexdigest() != baseh for p,x in others)' \
+              "${first}/bundle/plugin.json" "${changedNote}/bundle/plugin.json" "${changedPcm}/bundle/plugin.json" "${changedSetting}/bundle/plugin.json" "${changedDownmixSetting}/bundle/plugin.json"
             python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["registry_version"] == 1 and len(d["plugins"]) == 1 and d["plugins"][0]["bundle"] == sys.argv[2]' \
               ${registry} "${first}/bundle"
             python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["all_zones"] is True and d["zone_count"] == 3 and d["embedded_unique_samples"] == 1 and d["max_simultaneous_layers"] == 2 and d["embedded_pcm_bytes"] == 32' \
               "${multiZone}/selection-plan.json"
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["all_zones"] is True and d["zone_count"] == 2 and d["stereo_pair_count"] == 1 and d["mono_sample_count"] == 1 and d["unique_pcm_sample_count"] == 3 and d["logical_layer_count"] == 2 and d["max_simultaneous_layers"] == 2 and d["embedded_unique_samples"] == 2 and d["embedded_pcm_bytes"] == 96 and d["downmix_method"] == "q4_28_left_plus_right_divided_by_two_ties_even"' \
+              "${stereoDownmix}/selection-plan.json"
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["registry_version"] == 1 and d["plugins"][0]["bundle"] == sys.argv[2]' \
+              "${stereoRegistry}" "${stereoDownmix}/bundle"
+            ${packageFor system}/bin/functone-sf2 extract "${stereoSoundfont}" --drums 51 --output "$TMPDIR/stereo-no-downmix-ir"
+            if ${packageFor system}/bin/functone-sf2 compile "$TMPDIR/stereo-no-downmix-ir" --all-zones --approximate --plan --json > /dev/null 2>&1; then
+              echo 'Stereo plan unexpectedly succeeded without --downmix-stereo' >&2
+              exit 1
+            fi
           '';
         };
     in {
@@ -158,6 +187,8 @@
           plugin-registry-builder = test.registry;
           multizone-plugin-builder = test.multiZone;
           multizone-registry-builder = test.multiZoneRegistry;
+          stereo-downmix-plugin-builder = test.stereoDownmix;
+          stereo-downmix-registry-builder = test.stereoRegistry;
           registry-builder-tests = pkgs.runCommand "sf3-registry-builder-tests" {
             nativeBuildInputs = [ pkgs.python3 ];
           } ''

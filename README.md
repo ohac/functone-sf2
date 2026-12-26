@@ -40,15 +40,18 @@ compressed content are rejected rather than silently converted.
 
 See [Roadmap](docs/ROADMAP.md) and [IR v1](docs/IR_V1.md).
 
-SF4 now compiles one Selection's resolved Zones with `--all-zones`. The Guest
+SF4 compiles one Selection's resolved Zones with `--all-zones`. The Guest
 selects inclusive MIDI Key/Velocity matches, plays all matching layers, and
 stores each referenced PCM Sample once while preserving Zone-specific ranges,
 loops, tuning, attenuation, and envelopes. Layer contributions use a wide
 Q4.28-scaled accumulator and one final ties-to-even conversion/saturation.
-Stereo/linked-sample downmix remains unsupported, and `--approximate` remains
-required because the Modulator matrix and complete SF2 behavior are not
-implemented. See [SF4 Playback Engine v1](docs/PLAYBACK_ENGINE_SF4_V1.md) and
-[SF4 Completion](docs/SF4_COMPLETION.md) for remaining work.
+Verified linked Stereo Samples are one logical layer when
+`--downmix-stereo` is explicit; the deterministic mono rule is
+`(Left + Right) / 2` with ties-to-even conversion. Without the flag, Stereo
+Pairs are rejected. `--approximate` remains required because the Modulator
+matrix and complete SF2 behavior are not implemented. See
+[SF4 Playback Engine v1](docs/PLAYBACK_ENGINE_SF4_V1.md) and
+[SF4 Completion](docs/SF4_COMPLETION.md).
 [One-shot Plugin v1](docs/ONE_SHOT_PLUGIN_V1.md) remains the historical
 single-Zone conversion contract.
 
@@ -56,7 +59,8 @@ single-Zone conversion contract.
 
 The Flake exports `lib.<system>.mkSoundFontPlugin` and
 `lib.<system>.mkPluginRegistry`; `allZones = true` enables the Multi-Zone
-Compiler path. A Builder derivation runs `inspect`, `extract`,
+Compiler path and `downmixStereo = true` explicitly permits verified linked
+Stereo Pair conversion. A Builder derivation runs `inspect`, `extract`,
 `compile --plan`, and `compile`, then validates the Bundle. The Registry helper
 reads generated Bundles only during its build phase, so using a Plugin
 Derivation does not require IFD. See [Nix Builder](docs/NIX_BUILDER.md) and the

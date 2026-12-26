@@ -1499,6 +1499,8 @@ fn write_extraction(
                 sample.loop_start - sample.start,
                 sample.loop_end - sample.start,
             ],
+            original_pitch: Some(sample.origpitch),
+            pitch_correction: Some(sample.pitchadj),
         });
     }
     sample_files.sort_by_key(|s| s.sample_index);

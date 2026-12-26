@@ -26,7 +26,7 @@ def record(fmt: str, *values: object) -> bytes:
     return struct.pack("<" + fmt, *values)
 
 
-def make_sf2(variant: bool = False, multizone: bool = False) -> bytes:
+def make_sf2(variant: bool = False, multizone: bool = False, stereo: bool = False) -> bytes:
     info = b"".join([
         chunk(b"ifil", record("HH", 2, 1)),
         chunk(b"isng", b"EMU8000\0"),
@@ -34,8 +34,14 @@ def make_sf2(variant: bool = False, multizone: bool = False) -> bytes:
     ])
     # Deterministic signed PCM with a short transient and low-level tail, plus
     # the guard samples required by the SF2 sample pool convention.
-    pcm = [0, 12000 + int(variant), -9000, 6000, -4000, 2500, -1500, 900,
-           -500, 300, -180, 100, -60, 30, -15, 0] + [0] * 46
+    left_pcm = [0, 12000 + int(variant), -9000, 6000, -4000, 2500, -1500, 900,
+                -500, 300, -180, 100, -60, 30, -15, 0]
+    right_pcm = [0, 9000, -7000, 4500, -3000, 1800, -1100, 600,
+                 -300, 180, -100, 60, -30, 15, -8, 0]
+    mono_pcm = [-500, 700, -900, 1100, -1300, 1500, -1700, 1900,
+                -2100, 2300, -2500, 2700, -2900, 3100, -3300, 0]
+    pcm = left_pcm + right_pcm + (mono_pcm if multizone else []) if stereo else left_pcm
+    pcm += [0] * 46
     smpl = struct.pack("<" + "h" * len(pcm), *pcm)
     sdta = chunk(b"smpl", smpl)
 
@@ -46,10 +52,21 @@ def make_sf2(variant: bool = False, multizone: bool = False) -> bytes:
     pbag = record("HH", 0, 0) + record("HH", 1, 0)
     pmod = bytes(10)
     pgen = record("HH", 41, 0)
-    zone_count = 3 if multizone else 1
+    zone_count = 3 if multizone else 2 if stereo else 1
     inst = record("20sH", name("Synthetic Ride Instrument"), 0) + record("20sH", name("EOI"), zone_count)
     key_range = 51 | (52 << 8)
-    if multizone:
+    if stereo:
+        zones = [(51, 52, 1, 127, 0), (51, 52, 1, 127, 1)]
+        if multizone:
+            zones.append((51, 52, 1, 127, 2))
+        ibag = b"".join(record("HH", index * 3, 0) for index in range(len(zones) + 1))
+        igen = b"".join(
+            record("HH", 43, key_lo | (key_hi << 8))
+            + record("HH", 44, velocity_lo | (velocity_hi << 8))
+            + record("HH", 53, sample_index)
+            for key_lo, key_hi, velocity_lo, velocity_hi, sample_index in zones
+        )
+    elif multizone:
         zones = [
             (51, 52, 1, 63),
             (51, 52, 1, 127),
@@ -68,10 +85,24 @@ def make_sf2(variant: bool = False, multizone: bool = False) -> bytes:
         ibag = record("HH", 0, 0) + record("HH", 2, 0)
         igen = record("HH", 43, key_range) + record("HH", 53, 0)
     imod = bytes(10)
-    shdr = b"".join([
-        record("20sIIIIIBbHH", name("Synthetic Ride Sample"), 0, 16, 0, 16, 48000, 51, 0, 0, 1),
-        record("20sIIIIIBbHH", name("EOS"), len(pcm), len(pcm), len(pcm), len(pcm), 48000, 0, 0, 0, 1),
-    ])
+    if stereo:
+        stereo_headers = [
+            record("20sIIIIIBbHH", name("Synthetic Ride Left"), 0, 16, 0, 16, 48000, 51, 0, 1, 4),
+            record("20sIIIIIBbHH", name("Synthetic Ride Right"), 16, 32, 16, 32, 48000, 51, 0, 0, 2),
+        ]
+        if multizone:
+            stereo_headers.append(
+                record("20sIIIIIBbHH", name("Synthetic Ride Mono Layer"), 32, 48, 32, 48, 48000, 51, 0, 0, 1)
+            )
+        stereo_headers.append(
+            record("20sIIIIIBbHH", name("EOS"), len(pcm), len(pcm), len(pcm), len(pcm), 48000, 0, 0, 0, 1)
+        )
+        shdr = b"".join(stereo_headers)
+    else:
+        shdr = b"".join([
+            record("20sIIIIIBbHH", name("Synthetic Ride Sample"), 0, 16, 0, 16, 48000, 51, 0, 0, 1),
+            record("20sIIIIIBbHH", name("EOS"), len(pcm), len(pcm), len(pcm), len(pcm), 48000, 0, 0, 0, 1),
+        ])
     pdta = b"".join([
         chunk(b"phdr", phdr), chunk(b"pbag", pbag), chunk(b"pmod", pmod),
         chunk(b"pgen", pgen), chunk(b"inst", inst), chunk(b"ibag", ibag),
@@ -82,11 +113,13 @@ def make_sf2(variant: bool = False, multizone: bool = False) -> bytes:
 
 
 def main() -> int:
-    if len(sys.argv) < 2 or any(arg not in ("--variant", "--multizone") for arg in sys.argv[2:]):
-        print("usage: generate-synthetic-sf2.py OUTPUT.sf2 [--variant] [--multizone]", file=sys.stderr)
+    if len(sys.argv) < 2 or any(arg not in ("--variant", "--multizone", "--stereo") for arg in sys.argv[2:]):
+        print("usage: generate-synthetic-sf2.py OUTPUT.sf2 [--variant] [--multizone] [--stereo]", file=sys.stderr)
         return 2
     target = Path(sys.argv[1])
-    target.write_bytes(make_sf2("--variant" in sys.argv[2:], "--multizone" in sys.argv[2:]))
+    target.write_bytes(make_sf2(
+        "--variant" in sys.argv[2:], "--multizone" in sys.argv[2:], "--stereo" in sys.argv[2:]
+    ))
     return 0
 
 

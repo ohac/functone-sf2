@@ -1,4 +1,4 @@
-# SF4 Playback Engine v1 (Multi-Zone, partial)
+# SF4 Playback Engine v1
 
 This document describes the `sf4-zone-engine-1` single-Zone path and the
 separately identified `sf4-multizone-engine-1` path. Neither is a general SF2
@@ -17,12 +17,37 @@ PCM format/rate, Effective Start/End, Loop range, inclusive Key/Velocity
 ranges, root/tuning, attenuation, and Volume Envelope values. A referenced
 Sample's PCM storage is embedded once per Sample index; a Zone can use a
 different effective subrange of the same storage. The compiler currently
-limits a Selection to 32 Zones, 32 unique Samples, 8 simultaneous matching
-Layers, and 16 MiB of aggregate embedded PCM. The maximum Layer count is
+limits a Selection to 32 Zone records, 32 physical Samples, 8 simultaneous
+logical Layers, and 16 MiB of aggregate embedded PCM. A validated Stereo Pair
+has two physical Samples and one logical Layer. The maximum Layer count is
 computed over all 128 MIDI Keys and Velocities and rejected during planning if
 it exceeds eight. Each input WAV is hash-checked before embedding. The SF3 Nix
 Builder exposes this mode as `allZones = true` (default false) and includes
 the choice in the Derivation inputs.
+
+## Linked Stereo and explicit downmix
+
+SF2 Sample Type and Sample Link are validated as a reciprocal Left/Right pair.
+Self-links, missing or non-reciprocal links, unsupported linked types, and
+rate/length/loop/root/pitch-correction mismatches are rejected. If both sides
+have Zone records in the Selection, their Key/Velocity ranges, effective
+ranges, loop settings, tuning, attenuation, and envelope must agree. Matching
+left/right Zone records are coalesced in IR order, never added as separate
+Layers. An unmatched or ambiguous companion Zone is rejected.
+
+Downmix requires explicit `--downmix-stereo` (Nix:
+`downmixStereo = true`). PCM16/24 values are sign-extended into Q4.28, added in
+wide integer precision, divided by two with ties-to-even, then stored as Q4.28
+PCM. The resulting mono Sample uses the Zone's playback settings. There is no
+normalization, phase correction, crossfade, or automatic headroom change;
+opposite-polarity channels cancel. Other mono Layers use the Multi-Zone
+accumulator above. The option and conversion rule are included in Build
+Identity and Provenance.
+
+Plan output distinguishes physical Sample count, unique embedded storage,
+Stereo Pair count, mono Sample count, and logical Layer count. Both source WAVs
+are hash-checked; the downmixed PCM is embedded once. Existing limits remain
+32 physical Samples and 16 MiB embedded PCM.
 
 The Guest maps frequency to MIDI Key using equal-tempered A440 and
 round-to-nearest, ties-to-even. ABI velocity is mapped to MIDI velocity with
@@ -62,8 +87,8 @@ Project tail is requested.
 
 ## Explicit limitations
 
-Stereo/linked Samples are still rejected. `--downmix-stereo` is not
-implemented. SF2 default Modulators and explicit Modulator execution, Key
+Stereo output is not implemented. SF2 default Modulators and explicit
+Modulator execution, Key
 Number to Hold/Decay scaling (Generators 39/40), filters, modulation
 envelope/LFO, sends, exclusive class/choke, and automatic tail extension are
 not synthesized. Unsupported source data remains in IR and is reported by

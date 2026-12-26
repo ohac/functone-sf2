@@ -276,7 +276,7 @@ fn process_multizone(request: &ProcessRequestV1) -> u32 {
             }
             if zone.effective_start >= zone.effective_end
                 || zone.effective_end > zone.sample_frames
-                || !matches!(zone.pcm_bits, 16 | 24)
+                || !matches!(zone.pcm_bits, 16 | 24 | 32)
                 || !matches!(zone.sample_mode, 0 | 1 | 3)
                 || !zone.attenuation.is_finite()
                 || zone.attenuation < 0.0
@@ -400,7 +400,14 @@ fn read_zone_pcm(zone: &ZoneDescriptor, local_frame: u32) -> Option<i32> {
     if at.checked_add(bytes)? > embedded::PCM.len() {
         return None;
     }
-    if zone.pcm_bits == 16 {
+    if zone.pcm_bits == 32 {
+        Some(i32::from_le_bytes([
+            embedded::PCM[at],
+            embedded::PCM[at + 1],
+            embedded::PCM[at + 2],
+            embedded::PCM[at + 3],
+        ]))
+    } else if zone.pcm_bits == 16 {
         let raw = i16::from_le_bytes([embedded::PCM[at], embedded::PCM[at + 1]]);
         Some(i32::from(raw) << 13)
     } else {
