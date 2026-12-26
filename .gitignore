@@ -1,4 +1,9 @@
 /target
+/guest/target
 /result
 *.sf2
 *.sf3
+vendor/soundfont/.cargo-ok
+vendor/soundfont/.cargo_vcs_info.json
+vendor/soundfont/Cargo.lock
+vendor/soundfont/examples/

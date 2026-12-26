@@ -1,3 +1,4 @@
+mod compile;
 mod ir;
 mod sf2;
 
@@ -17,6 +18,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    Compile {
+        input: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        selection_index: Option<usize>,
+        #[arg(long)]
+        zone_index: Option<usize>,
+        #[arg(long)]
+        approximate: bool,
+        #[arg(long, requires = "approximate")]
+        ignore_loop: bool,
+        #[arg(long, conflicts_with = "output")]
+        plan: bool,
+        #[arg(long)]
+        json: bool,
+    },
     Inspect {
         input: PathBuf,
         #[arg(long)]
@@ -69,6 +87,77 @@ fn parse_numbers(text: &str) -> Result<Vec<u8>, String> {
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Compile {
+            input,
+            output,
+            selection_index,
+            zone_index,
+            approximate,
+            ignore_loop,
+            plan,
+            json,
+        } => {
+            let options = compile::CompileOptions {
+                selection_index,
+                zone_index,
+                approximate,
+                ignore_loop,
+            };
+            if plan {
+                let report = compile::plan(&input, &options)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "Plugin: {} v{}",
+                        report.plugin_id,
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    println!(
+                        "Selection/Zone: {}/{} ({:?})",
+                        report.selection_index, report.zone_index, report.selection_name
+                    );
+                    println!(
+                        "Sample: {} frames at {} Hz, PCM{}, effective PCM {} bytes",
+                        report.sample_frames,
+                        report.sample_rate,
+                        report.pcm_bits,
+                        report.embedded_pcm_bytes
+                    );
+                    println!("Estimated Module: {} bytes", report.estimated_module_bytes);
+                    for feature in report.ignored_features {
+                        println!("Approximation: {feature}");
+                    }
+                }
+            } else {
+                if !approximate {
+                    return Err("compile requires --approximate because SF2 default Modulators and full SF2 behavior are not implemented; use --plan to inspect without building".into());
+                }
+                let output = output.ok_or("compile requires --output DIR unless --plan is used")?;
+                let result = compile::compile(&input, &output, &options)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "Compiled {} v{} to {}",
+                        result.plan.plugin_id,
+                        result.plugin_version,
+                        result.output.display()
+                    );
+                    println!(
+                        "Module: {} bytes, SHA-256 {}",
+                        result.module_bytes, result.module_sha256
+                    );
+                    println!("Manifest SHA-256: {}", result.manifest_sha256);
+                }
+            }
+        }
         Command::Inspect { input, json } => {
             let report = sf2::inspect(&input)?;
             if json {

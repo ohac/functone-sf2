@@ -1,0 +1,22 @@
+[package]
+name = "functone-sf2-one-shot-guest"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+functone-plugin-api = { path = "../vendor/functone-plugin-api" }
+functone-plugin-sdk = { path = "../vendor/functone-plugin-sdk" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

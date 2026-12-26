@@ -1,0 +1,2171 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Component, Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+const IR_SCHEMA_VERSION: u32 = 1;
+const ENGINE_VERSION: &str = "oneshot-1";
+const ABI_VERSION: u32 = 1;
+const MAX_IR_JSON_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TOTAL_SAMPLE_WAV_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EMBEDDED_PCM_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_MODULE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_GUEST_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
+static STAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug)]
+pub struct CompileOptions {
+    pub selection_index: Option<usize>,
+    pub zone_index: Option<usize>,
+    pub approximate: bool,
+    pub ignore_loop: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompilePlan {
+    pub ir_schema_version: u32,
+    pub selection_index: usize,
+    pub zone_index: usize,
+    pub selection_kind: String,
+    pub selection_name: String,
+    pub selected_percussion_note: Option<u8>,
+    pub selected_key_range: [u8; 2],
+    pub selected_velocity_range: [u8; 2],
+    pub sample_index: usize,
+    pub sample_frames: u32,
+    pub effective_frames: u32,
+    pub sample_rate: u32,
+    pub pcm_bits: u8,
+    pub embedded_pcm_bytes: u64,
+    pub estimated_module_bytes: u64,
+    pub selection_identity_sha256: String,
+    pub plugin_build_identity_sha256: String,
+    pub plugin_id: String,
+    pub approximation_required: bool,
+    pub ignored_features: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompileResult {
+    pub plan: CompilePlan,
+    pub plugin_version: String,
+    pub module_sha256: String,
+    pub manifest_sha256: String,
+    pub module_bytes: u64,
+    pub guest_memory_limit_bytes: u64,
+    pub output: PathBuf,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct IrManifest {
+    ir_schema_version: u32,
+    extraction_profile_version: u32,
+    compiler_version: String,
+    source_sf2_sha256: String,
+    source: IrSource,
+    program_bitmap: String,
+    percussion_bitmap: String,
+    settings: IrSettings,
+    selection_identity_sha256: String,
+    candidate_plugin_id: String,
+    selections: Vec<IrSelection>,
+    samples: Vec<IrSampleFile>,
+    unsupported_features: Vec<String>,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct IrSource {
+    name: String,
+    version_major: u16,
+    version_minor: u16,
+    sound_engine: String,
+    copyright: Option<String>,
+    software: Option<String>,
+    has_sm24: bool,
+    preset_count: usize,
+    instrument_count: usize,
+    sample_count: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct IrSettings {
+    melodic_bank: u16,
+    drum_bank: u16,
+    drum_preset: u16,
+    sample_encoding: String,
+    selected_programs: Vec<u8>,
+    selected_drums: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct IrSelection {
+    kind: String,
+    bank: u16,
+    program: u8,
+    name: String,
+    preset_index: usize,
+    zones: Vec<IrZone>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct IrZone {
+    instrument_index: usize,
+    instrument_name: String,
+    sample_index: usize,
+    key_range: [u8; 2],
+    velocity_range: [u8; 2],
+    preset_global_generators: Vec<IrGenerator>,
+    preset_local_generators: Vec<IrGenerator>,
+    instrument_global_generators: Vec<IrGenerator>,
+    instrument_local_generators: Vec<IrGenerator>,
+    generator_resolution_inputs: Vec<IrResolution>,
+    sample_header: IrSampleHeader,
+    effective_sample_range: [u32; 2],
+    effective_loop_range: Option<[u32; 2]>,
+    unsupported_modulators: Vec<IrModulator>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct IrGenerator {
+    operator: u16,
+    amount: IrAmount,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+enum IrAmount {
+    Signed(i16),
+    Unsigned(u16),
+    Range([u8; 2]),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct IrResolution {
+    operator: u16,
+    contributions: Vec<IrContribution>,
+    resolution_rule: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct IrContribution {
+    layer: String,
+    amount: IrAmount,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct IrModulator {
+    source: u16,
+    destination: u16,
+    amount: i16,
+    amount_source: u16,
+    transform: u16,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct IrSampleHeader {
+    name: String,
+    sample_rate: u32,
+    original_pitch: u8,
+    pitch_correction: i8,
+    linked_sample_index: u16,
+    sample_type: String,
+    source_range: [u32; 2],
+    loop_range: [u32; 2],
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct IrSampleFile {
+    sample_index: usize,
+    file: String,
+    sample_rate: u32,
+    frames: u32,
+    pcm_bits: u8,
+    sha256: String,
+    sample_type: String,
+    linked_sample_index: u16,
+    source_range: [u32; 2],
+    loop_range: [u32; 2],
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstrumentsDocument {
+    ir_schema_version: u32,
+    selections: Vec<IrSelection>,
+}
+
+#[derive(Serialize)]
+struct SelectionIdentityInput<'a> {
+    source_sf2_sha256: &'a str,
+    program_bitmap: &'a str,
+    percussion_bitmap: &'a str,
+    melodic_bank: u16,
+    percussion_bank: u16,
+    percussion_preset: u16,
+    extraction_profile_version: u32,
+    sample_encoding: &'a str,
+}
+
+#[derive(Serialize)]
+struct BuildIdentityInput<'a> {
+    source_sf2_sha256: &'a str,
+    selection_identity_sha256: &'a str,
+    selection_index: usize,
+    zone_index: usize,
+    sample_sha256: &'a str,
+    instrument_document_sha256: &'a str,
+    playback_engine_version: &'a str,
+    compiler_version: &'a str,
+    guest_source_sha256: &'a str,
+    rustc_version: &'a str,
+    target: &'a str,
+    approximation_mode: &'a str,
+    ignore_loop: bool,
+    abi_version: u32,
+}
+
+#[derive(Serialize)]
+struct PluginManifest<'a> {
+    manifest_version: u32,
+    plugin_id: &'a str,
+    plugin_version: &'a str,
+    abi_version: u32,
+    module: &'static str,
+    sha256: &'a str,
+    kind: &'static str,
+    reproducibility: &'static str,
+    audio: AudioPorts,
+    parameters: Vec<serde_json::Value>,
+    capabilities: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+struct AudioPorts {
+    inputs: Vec<serde_json::Value>,
+    outputs: Vec<AudioPort>,
+}
+
+#[derive(Serialize)]
+struct AudioPort {
+    id: &'static str,
+    channels: [u32; 1],
+}
+
+#[derive(Serialize)]
+struct Provenance {
+    provenance_version: u32,
+    source_sf2_sha256: String,
+    selection_identity_sha256: String,
+    plugin_build_identity_sha256: String,
+    plugin_id: String,
+    plugin_version: String,
+    module_sha256: String,
+    manifest_sha256: String,
+    selection_index: usize,
+    zone_index: usize,
+    selection_kind: String,
+    selection_name: String,
+    selection_bank: u16,
+    selection_program: u8,
+    selected_percussion_note: Option<u8>,
+    sample_index: usize,
+    sample_sha256: String,
+    playback_engine_version: String,
+    abi_version: u32,
+    target: String,
+    rustc_version: String,
+    approximation_mode: String,
+    ignored_features: Vec<String>,
+    note_duration_contract: String,
+}
+
+struct LoadedIr {
+    manifest: IrManifest,
+    selection_index: usize,
+    zone_index: usize,
+    selection: IrSelection,
+    selected_percussion_note: Option<u8>,
+    zone: IrZone,
+    sample: IrSampleFile,
+    instruments_document_sha256: String,
+    sample_pcm: Vec<u8>,
+    root_key: u8,
+    scale_tuning: f64,
+    tuning_cents: f64,
+    attenuation: f64,
+    ignored_features: Vec<String>,
+    warnings: Vec<String>,
+}
+
+impl LoadedIr {
+    fn load(root: &Path, options: &CompileOptions) -> Result<Self, String> {
+        let root_meta = fs::symlink_metadata(root)
+            .map_err(|error| format!("cannot inspect IR directory: {error}"))?;
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Err("IR input must be a real directory, not a symlink".into());
+        }
+        let root = fs::canonicalize(root)
+            .map_err(|error| format!("cannot resolve IR directory: {error}"))?;
+        let manifest_path = checked_ir_file(&root, "manifest.json")?;
+        let instruments_path = checked_ir_file(&root, "instruments.json")?;
+        let manifest_bytes = read_bounded(&manifest_path, MAX_IR_JSON_BYTES)?;
+        let instruments_bytes = read_bounded(&instruments_path, MAX_IR_JSON_BYTES)?;
+        let manifest: IrManifest = serde_json::from_slice(&manifest_bytes)
+            .map_err(|error| format!("invalid IR manifest.json: {error}"))?;
+        let instruments: InstrumentsDocument = serde_json::from_slice(&instruments_bytes)
+            .map_err(|error| format!("invalid IR instruments.json: {error}"))?;
+        if manifest.ir_schema_version != IR_SCHEMA_VERSION
+            || instruments.ir_schema_version != IR_SCHEMA_VERSION
+        {
+            return Err("only IR Schema Version 1 is supported".into());
+        }
+        if manifest.extraction_profile_version != 1 || manifest.compiler_version.is_empty() {
+            return Err(
+                "unsupported IR Extraction Profile Version or empty compiler identity".into(),
+            );
+        }
+        let expected_encoding = if manifest.source.has_sm24 {
+            "PCM24"
+        } else {
+            "PCM16"
+        };
+        if manifest.settings.sample_encoding != expected_encoding
+            || manifest.samples.iter().any(|sample| {
+                format!("PCM{}", sample.pcm_bits) != manifest.settings.sample_encoding
+            })
+        {
+            return Err(
+                "IR sm24 metadata, extraction encoding, and Sample bit depths disagree".into(),
+            );
+        }
+        if !valid_sha(&manifest.source_sf2_sha256)
+            || !valid_sha(&manifest.selection_identity_sha256)
+            || manifest.selections != instruments.selections
+        {
+            return Err("IR Manifest and instruments.json identity/content mismatch".into());
+        }
+        validate_selection_identity(&manifest)?;
+        let expected_candidate = format!(
+            "org.functone.sf2.{}",
+            &manifest.selection_identity_sha256[..47]
+        );
+        if manifest.candidate_plugin_id != expected_candidate {
+            return Err("IR Candidate Plugin ID does not match its Selection Identity".into());
+        }
+        validate_selection_table(&manifest)?;
+        if manifest.selections.is_empty() {
+            return Err("IR contains no selected sound".into());
+        }
+        let selection_index = match options.selection_index {
+            Some(index) if index < manifest.selections.len() => index,
+            Some(index) => return Err(format!("selection index {index} is out of range")),
+            None if manifest.selections.len() == 1 => 0,
+            None => {
+                return Err(
+                    "IR contains multiple selections; choose one with --selection-index".into(),
+                );
+            }
+        };
+        let selection = manifest.selections[selection_index].clone();
+        let selected_percussion_note = if selection.kind == "percussion_note" {
+            let drum_index = selection_index
+                .checked_sub(manifest.settings.selected_programs.len())
+                .ok_or("IR percussion selection appears before melodic selections")?;
+            Some(
+                *manifest
+                    .settings
+                    .selected_drums
+                    .get(drum_index)
+                    .ok_or("IR percussion selection has no matching selected Note")?,
+            )
+        } else {
+            None
+        };
+        let zone_index = match options.zone_index {
+            Some(index) if index < selection.zones.len() => index,
+            Some(index) => return Err(format!("zone index {index} is out of range")),
+            None if selection.zones.len() == 1 => 0,
+            None => {
+                return Err(
+                    "selected sound contains multiple Zones; choose one with --zone-index".into(),
+                );
+            }
+        };
+        let zone = selection.zones[zone_index].clone();
+        if zone.key_range[0] > zone.key_range[1]
+            || zone.velocity_range[0] == 0
+            || zone.velocity_range[0] > zone.velocity_range[1]
+            || zone.effective_sample_range[0] >= zone.effective_sample_range[1]
+        {
+            return Err("selected Zone contains an invalid key, velocity, or Sample range".into());
+        }
+        if selected_percussion_note
+            .is_some_and(|note| note < zone.key_range[0] || note > zone.key_range[1])
+        {
+            return Err("selected percussion Note is outside the selected Zone key range".into());
+        }
+        let samples_dir = checked_ir_directory(&root, "samples")?;
+        let mut unique_samples = BTreeSet::new();
+        let mut total_wav_bytes = 0_u64;
+        for sample in &manifest.samples {
+            if !unique_samples.insert(sample.sample_index)
+                || sample.sample_index >= manifest.source.sample_count
+                || !valid_sha(&sample.sha256)
+                || !(400..=384_000).contains(&sample.sample_rate)
+                || !matches!(sample.pcm_bits, 16 | 24)
+                || sample.frames == 0
+            {
+                return Err("IR Sample table contains a duplicate or invalid entry".into());
+            }
+            let sample_path = checked_sample_path(&root, &samples_dir, &sample.file)?;
+            let metadata = fs::metadata(&sample_path)
+                .map_err(|error| format!("cannot inspect IR Sample: {error}"))?;
+            total_wav_bytes = total_wav_bytes
+                .checked_add(metadata.len())
+                .ok_or("IR Sample byte count overflow")?;
+            if total_wav_bytes > MAX_TOTAL_SAMPLE_WAV_BYTES {
+                return Err("IR Sample files exceed the 512 MiB validation limit".into());
+            }
+            if hash_file(&sample_path)? != sample.sha256 {
+                return Err(format!(
+                    "IR Sample {} SHA-256 mismatch",
+                    sample.sample_index
+                ));
+            }
+            validate_wav_header(&sample_path, sample)?;
+        }
+        let sample = manifest
+            .samples
+            .iter()
+            .find(|sample| sample.sample_index == zone.sample_index)
+            .ok_or("selected Zone references a Sample absent from the Manifest")?
+            .clone();
+        if sample.sample_rate != zone.sample_header.sample_rate
+            || sample.frames
+                != zone.sample_header.source_range[1]
+                    .checked_sub(zone.sample_header.source_range[0])
+                    .ok_or("Sample Header range underflow")?
+            || sample.source_range != zone.sample_header.source_range
+            || sample.sample_type != zone.sample_header.sample_type
+            || sample.linked_sample_index != zone.sample_header.linked_sample_index
+            || sample.source_range
+                != [
+                    zone.sample_header.source_range[0],
+                    zone.sample_header.source_range[1],
+                ]
+        {
+            return Err("selected Zone Sample Header does not match the IR Sample record".into());
+        }
+        let start = zone.effective_sample_range[0]
+            .checked_sub(sample.source_range[0])
+            .ok_or("effective Sample Start precedes the Sample Header")?;
+        let end = zone.effective_sample_range[1]
+            .checked_sub(sample.source_range[0])
+            .ok_or("effective Sample End precedes the Sample Header")?;
+        if end > sample.frames || start >= end {
+            return Err("effective Sample range exceeds its Sample Header".into());
+        }
+        let effective_frames = end - start;
+        let pcm_len = u64::from(effective_frames)
+            .checked_mul(u64::from(sample.pcm_bits / 8))
+            .ok_or("embedded PCM size overflow")?;
+        if pcm_len > MAX_EMBEDDED_PCM_BYTES {
+            return Err("selected PCM exceeds the 16 MiB per-Plugin embedded Sample limit".into());
+        }
+        let sample_path = checked_sample_path(&root, &samples_dir, &sample.file)?;
+        let byte_start = u64::from(start)
+            .checked_mul(u64::from(sample.pcm_bits / 8))
+            .and_then(|value| value.checked_add(44))
+            .ok_or("WAV Sample Start offset overflow")?;
+        let byte_len =
+            usize::try_from(pcm_len).map_err(|_| "embedded PCM does not fit this platform")?;
+        let mut sample_file = File::open(&sample_path)
+            .map_err(|error| format!("cannot open selected Sample WAV: {error}"))?;
+        sample_file
+            .seek(SeekFrom::Start(byte_start))
+            .map_err(|error| format!("cannot seek selected Sample WAV: {error}"))?;
+        let mut sample_pcm = vec![0_u8; byte_len];
+        sample_file
+            .read_exact(&mut sample_pcm)
+            .map_err(|error| format!("cannot read selected PCM range: {error}"))?;
+        let instruments_document_sha256 = hash_bytes(&instruments_bytes);
+        let root_key = generator_substitution(&zone, 58)
+            .map(|value| u8::try_from(value).map_err(|_| "root_key generator is outside 0..=127"))
+            .transpose()?
+            .unwrap_or(zone.sample_header.original_pitch);
+        if root_key > 127 {
+            return Err("Sample root key is outside 0..=127".into());
+        }
+        let scale_tuning = f64::from(generator_value(&zone, 56).unwrap_or(100));
+        if !(0..=1200).contains(&(scale_tuning as i32)) {
+            return Err(
+                "Scale Tuning Generator is outside the supported 0..=1200 cents range".into(),
+            );
+        }
+        let coarse = generator_value(&zone, 51).unwrap_or(0);
+        let fine = generator_value(&zone, 52).unwrap_or(0);
+        let tuning_cents = f64::from(coarse) * 100.0 + f64::from(fine)
+            - f64::from(zone.sample_header.pitch_correction);
+        if !(-12_800.0..=12_800.0).contains(&tuning_cents) {
+            return Err("resolved tuning exceeds supported bounds".into());
+        }
+        let attenuation_cb = generator_value(&zone, 48).unwrap_or(0);
+        if !(0..=14_400).contains(&attenuation_cb) {
+            return Err(
+                "Initial Attenuation is outside the supported 0..=14400 centibel range".into(),
+            );
+        }
+        let attenuation = 10.0_f64.powf(-(attenuation_cb as f64) / 200.0);
+        let mut ignored_features = BTreeSet::new();
+        ignored_features.insert(
+            "SF2 standard default Modulators are not evaluated; velocity uses linear amplitude scaling".to_owned(),
+        );
+        if !zone.unsupported_modulators.is_empty() {
+            ignored_features.insert(format!(
+                "{} explicit Preset/Instrument Modulator records are not evaluated",
+                zone.unsupported_modulators.len()
+            ));
+        }
+        let mode = generator_sample_mode(&zone).unwrap_or(0);
+        if mode & !0b11 != 0 || (mode & 0b10 != 0 && mode & 0b01 == 0) {
+            return Err(format!(
+                "selected Zone has invalid or unsupported Sample Modes flags: {mode}"
+            ));
+        }
+        if mode & 1 != 0 {
+            if options.ignore_loop {
+                ignored_features
+                    .insert("Sample loop is explicitly ignored; playback is one-shot".to_owned());
+            } else {
+                return Err("selected Sample has a Loop mode; pass --ignore-loop --approximate to accept one-shot playback".into());
+            }
+        }
+        if zone.sample_header.sample_type != "mono" {
+            return Err("Stereo/linked Samples are unsupported by the mono Plugin ABI".into());
+        }
+        let ignored_generators = zone
+            .generator_resolution_inputs
+            .iter()
+            .filter(|item| !supported_generator(item.operator))
+            .map(|item| item.operator)
+            .collect::<BTreeSet<_>>();
+        if !ignored_generators.is_empty() {
+            ignored_features.insert(format!(
+                "Generator operators {ignored_generators:?} are retained but not synthesized"
+            ));
+        }
+        if !options.approximate {
+            return Err("the one-shot engine omits the SF2 default Modulator set; pass --approximate to explicitly accept this non-full-SF2 rendering".into());
+        }
+        let mut warnings = manifest.warnings.clone();
+        warnings.extend(manifest.unsupported_features.iter().cloned());
+        warnings.extend([
+            "This is a one-shot Sample approximation, not complete SF2 playback compatibility"
+                .into(),
+            "The Host controls voice duration; the Plugin cannot extend the Project tail".into(),
+        ]);
+        warnings.sort();
+        warnings.dedup();
+        Ok(Self {
+            manifest,
+            selection_index,
+            zone_index,
+            selection,
+            selected_percussion_note,
+            zone,
+            sample,
+            instruments_document_sha256,
+            sample_pcm,
+            root_key,
+            scale_tuning,
+            tuning_cents,
+            attenuation,
+            ignored_features: ignored_features.into_iter().collect(),
+            warnings,
+        })
+    }
+}
+
+pub fn plan(root: &Path, options: &CompileOptions) -> Result<CompilePlan, String> {
+    // Planning always reports the approximation requirements; only a real
+    // compilation requires the caller to opt in explicitly.
+    let mut planning_options = options.clone();
+    planning_options.approximate = true;
+    let loaded = LoadedIr::load(root, &planning_options)?;
+    make_plan(
+        &loaded,
+        options,
+        &command_version("rustc")?,
+        "wasm32-unknown-unknown",
+    )
+}
+
+pub fn compile(
+    root: &Path,
+    output: &Path,
+    options: &CompileOptions,
+) -> Result<CompileResult, String> {
+    let loaded = LoadedIr::load(root, options)?;
+    let rustc_version = command_version("rustc")?;
+    if !rustc_version.starts_with("rustc 1.85.1 ") {
+        return Err(format!(
+            "Guest builds require pinned rustc 1.85.1; found {rustc_version}"
+        ));
+    }
+    let plan = make_plan(&loaded, options, &rustc_version, "wasm32-unknown-unknown")?;
+    let out_parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let out_parent = fs::canonicalize(out_parent)
+        .map_err(|error| format!("cannot resolve Bundle output parent: {error}"))?;
+    if !out_parent.is_dir() {
+        return Err("Bundle output parent is not a directory".into());
+    }
+    let leaf = output
+        .file_name()
+        .ok_or("Bundle output must name a new directory")?;
+    let final_path = out_parent.join(leaf);
+    if fs::symlink_metadata(&final_path).is_ok() {
+        return Err(format!(
+            "Bundle output already exists; refusing overwrite: {}",
+            final_path.display()
+        ));
+    }
+    let stage = make_stage(&out_parent, leaf)?;
+    let result = build_bundle(&loaded, &plan, options, &rustc_version, &stage);
+    match result {
+        Ok(result) => {
+            if fs::symlink_metadata(&final_path).is_ok() {
+                let _ = fs::remove_dir_all(&stage);
+                return Err("Bundle output appeared concurrently; refusing overwrite".into());
+            }
+            if let Err(error) = fs::remove_dir_all(stage.join("guest-build")) {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(format!(
+                    "cannot remove temporary Guest build files: {error}"
+                ));
+            }
+            fs::rename(&stage, &final_path).map_err(|error| {
+                let _ = fs::remove_dir_all(&stage);
+                format!("cannot publish Bundle: {error}")
+            })?;
+            Ok(CompileResult {
+                output: final_path,
+                ..result
+            })
+        }
+        Err(error) => {
+            let _ = fs::remove_dir_all(&stage);
+            Err(error)
+        }
+    }
+}
+
+fn make_plan(
+    loaded: &LoadedIr,
+    options: &CompileOptions,
+    rustc_version: &str,
+    target: &str,
+) -> Result<CompilePlan, String> {
+    let guest_source_sha256 = guest_source_hash()?;
+    let identity_input = BuildIdentityInput {
+        source_sf2_sha256: &loaded.manifest.source_sf2_sha256,
+        selection_identity_sha256: &loaded.manifest.selection_identity_sha256,
+        selection_index: loaded.selection_index,
+        zone_index: loaded.zone_index,
+        sample_sha256: &loaded.sample.sha256,
+        instrument_document_sha256: &loaded.instruments_document_sha256,
+        playback_engine_version: ENGINE_VERSION,
+        compiler_version: env!("CARGO_PKG_VERSION"),
+        guest_source_sha256: &guest_source_sha256,
+        rustc_version,
+        target,
+        approximation_mode: "one-shot-explicit-approximation-v1",
+        ignore_loop: options.ignore_loop,
+        abi_version: ABI_VERSION,
+    };
+    let bytes = serde_json::to_vec(&identity_input).map_err(|error| error.to_string())?;
+    let build_identity = hash_bytes(&bytes);
+    let plugin_id = format!("org.functone.sf2.{}", &build_identity[..47]);
+    if plugin_id.len() != 64 {
+        return Err("generated Plugin ID is outside the ABI v1 identifier limit".into());
+    }
+    let pcm_bytes = loaded.sample_pcm.len() as u64;
+    Ok(CompilePlan {
+        ir_schema_version: IR_SCHEMA_VERSION,
+        selection_index: loaded.selection_index,
+        zone_index: loaded.zone_index,
+        selection_kind: loaded.selection.kind.clone(),
+        selection_name: loaded.selection.name.clone(),
+        selected_percussion_note: loaded.selected_percussion_note,
+        selected_key_range: loaded.zone.key_range,
+        selected_velocity_range: loaded.zone.velocity_range,
+        sample_index: loaded.sample.sample_index,
+        sample_frames: loaded.sample.frames,
+        effective_frames: loaded.zone.effective_sample_range[1]
+            - loaded.zone.effective_sample_range[0],
+        sample_rate: loaded.sample.sample_rate,
+        pcm_bits: loaded.sample.pcm_bits,
+        embedded_pcm_bytes: pcm_bytes,
+        estimated_module_bytes: pcm_bytes.saturating_add(512 * 1024),
+        selection_identity_sha256: loaded.manifest.selection_identity_sha256.clone(),
+        plugin_build_identity_sha256: build_identity,
+        plugin_id,
+        approximation_required: true,
+        ignored_features: loaded.ignored_features.clone(),
+        warnings: loaded.warnings.clone(),
+    })
+}
+
+fn build_bundle(
+    loaded: &LoadedIr,
+    plan: &CompilePlan,
+    options: &CompileOptions,
+    rustc_version: &str,
+    stage: &Path,
+) -> Result<CompileResult, String> {
+    let source_root = compiler_source_root();
+    let guest_dir = stage.join("guest-build/project/guest");
+    fs::create_dir_all(guest_dir.join("src"))
+        .map_err(|error| format!("cannot create Guest staging directory: {error}"))?;
+    for (source, destination) in [
+        ("guest/Cargo.toml", guest_dir.join("Cargo.toml")),
+        ("guest/Cargo.lock", guest_dir.join("Cargo.lock")),
+        ("guest/src/lib.rs", guest_dir.join("src/lib.rs")),
+    ] {
+        fs::copy(source_root.join(source), &destination).map_err(|error| {
+            format!(
+                "cannot stage Guest input {}: {error}",
+                destination.display()
+            )
+        })?;
+    }
+    let vendor_dir = guest_dir
+        .parent()
+        .ok_or("staged Guest parent path is missing")?
+        .join("vendor");
+    for (source, destination) in [
+        (
+            "vendor/functone-plugin-api/Cargo.toml",
+            vendor_dir.join("functone-plugin-api/Cargo.toml"),
+        ),
+        (
+            "vendor/functone-plugin-api/src/lib.rs",
+            vendor_dir.join("functone-plugin-api/src/lib.rs"),
+        ),
+        (
+            "vendor/functone-plugin-sdk/Cargo.toml",
+            vendor_dir.join("functone-plugin-sdk/Cargo.toml"),
+        ),
+        (
+            "vendor/functone-plugin-sdk/src/lib.rs",
+            vendor_dir.join("functone-plugin-sdk/src/lib.rs"),
+        ),
+    ] {
+        let parent = destination
+            .parent()
+            .ok_or("Guest vendor destination has no parent")?;
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create vendored SDK directory: {error}"))?;
+        fs::copy(source_root.join(source), &destination)
+            .map_err(|error| format!("cannot stage vendored SDK input: {error}"))?;
+    }
+    write_guest_data(loaded, &guest_dir.join("src"))?;
+    let target_dir = guest_dir.join("target");
+    let mut command = Command::new("cargo");
+    command
+        .arg("build")
+        .arg("--offline")
+        .arg("--locked")
+        .arg("--release")
+        .arg("--target")
+        .arg("wasm32-unknown-unknown")
+        .arg("--manifest-path")
+        .arg(guest_dir.join("Cargo.toml"))
+        .env("RUSTC", "rustc")
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("CARGO_INCREMENTAL", "0")
+        .env("SOURCE_DATE_EPOCH", "1")
+        .env("CARGO_NET_OFFLINE", "true")
+        .env(
+            "RUSTFLAGS",
+            "-C link-arg=--export-memory -C link-arg=--max-memory=67108864 -C strip=symbols",
+        );
+    let result = command
+        .output()
+        .map_err(|error| format!("cannot execute offline Guest Cargo build: {error}"))?;
+    if !result.status.success() {
+        return Err(format!(
+            "Guest WASM build failed:\n{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        ));
+    }
+    let built_module =
+        target_dir.join("wasm32-unknown-unknown/release/functone_sf2_one_shot_guest.wasm");
+    let module_bytes = fs::read(&built_module)
+        .map_err(|error| format!("cannot read built WASM module: {error}"))?;
+    if module_bytes.is_empty() || module_bytes.len() as u64 > MAX_MODULE_BYTES {
+        return Err(format!(
+            "Guest Module size {} exceeds the Host's 32 MiB limit",
+            module_bytes.len()
+        ));
+    }
+    let module_sha256 = hash_bytes(&module_bytes);
+    let plugin_version = PLUGIN_VERSION.to_owned();
+    let manifest = PluginManifest {
+        manifest_version: 1,
+        plugin_id: &plan.plugin_id,
+        plugin_version: &plugin_version,
+        abi_version: ABI_VERSION,
+        module: "module.wasm",
+        sha256: &module_sha256,
+        kind: "source",
+        reproducibility: "impure",
+        audio: AudioPorts {
+            inputs: Vec::new(),
+            outputs: vec![AudioPort {
+                id: "audio",
+                channels: [1],
+            }],
+        },
+        parameters: Vec::new(),
+        capabilities: vec!["source", "one_shot_sample_playback"],
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
+    let manifest_sha256 = hash_bytes(&manifest_bytes);
+    write_new(stage.join("module.wasm"), &module_bytes)?;
+    write_new(stage.join("plugin.json"), &manifest_bytes)?;
+    let provenance = Provenance {
+        provenance_version: 1,
+        source_sf2_sha256: loaded.manifest.source_sf2_sha256.clone(),
+        selection_identity_sha256: loaded.manifest.selection_identity_sha256.clone(),
+        plugin_build_identity_sha256: plan.plugin_build_identity_sha256.clone(),
+        plugin_id: plan.plugin_id.clone(),
+        plugin_version: plugin_version.clone(),
+        module_sha256: module_sha256.clone(),
+        manifest_sha256: manifest_sha256.clone(),
+        selection_index: loaded.selection_index,
+        zone_index: loaded.zone_index,
+        selection_kind: loaded.selection.kind.clone(),
+        selection_name: loaded.selection.name.clone(),
+        selection_bank: loaded.selection.bank,
+        selection_program: loaded.selection.program,
+        selected_percussion_note: loaded.selected_percussion_note,
+        sample_index: loaded.sample.sample_index,
+        sample_sha256: loaded.sample.sha256.clone(),
+        playback_engine_version: ENGINE_VERSION.into(),
+        abi_version: ABI_VERSION,
+        target: "wasm32-unknown-unknown".into(),
+        rustc_version: rustc_version.to_owned(),
+        approximation_mode: "one-shot-explicit-approximation-v1".into(),
+        ignored_features: plan.ignored_features.clone(),
+        note_duration_contract: "Host frames determine output extent. The Plugin cannot extend the Note or Project tail; bind frames to gate_frames plus a Release Envelope when the Sample should continue through release.".into(),
+    };
+    let provenance_bytes =
+        serde_json::to_vec_pretty(&provenance).map_err(|error| error.to_string())?;
+    write_new(stage.join("provenance.json"), &provenance_bytes)?;
+    let _ = options;
+    Ok(CompileResult {
+        plan: plan.clone(),
+        plugin_version,
+        module_sha256,
+        manifest_sha256,
+        module_bytes: module_bytes.len() as u64,
+        guest_memory_limit_bytes: MAX_GUEST_MEMORY_BYTES,
+        output: stage.to_path_buf(),
+    })
+}
+
+fn write_guest_data(loaded: &LoadedIr, source_dir: &Path) -> Result<(), String> {
+    write_new(source_dir.join("sample.raw"), &loaded.sample_pcm)?;
+    let constants = format!(
+        "pub const PCM_BITS: u8 = {};\npub const PCM_SAMPLE_RATE: u32 = {};\npub const PCM_FRAMES: u32 = {};\npub const ROOT_KEY: f64 = {:.17};\npub const SCALE_TUNING: f64 = {:.17};\npub const TUNING_CENTS: f64 = {:.17};\npub const ATTENUATION: f64 = {:.17};\npub const VELOCITY_RANGE: [u8; 2] = [{}, {}];\npub const KEY_RANGE: [u8; 2] = [{}, {}];\npub static PCM: &[u8] = include_bytes!(\"sample.raw\");\n",
+        loaded.sample.pcm_bits,
+        loaded.sample.sample_rate,
+        loaded.zone.effective_sample_range[1] - loaded.zone.effective_sample_range[0],
+        f64::from(loaded.root_key),
+        loaded.scale_tuning,
+        loaded.tuning_cents,
+        loaded.attenuation,
+        loaded.zone.velocity_range[0],
+        loaded.zone.velocity_range[1],
+        loaded.zone.key_range[0],
+        loaded.zone.key_range[1],
+    );
+    write_new(source_dir.join("embedded.rs"), constants.as_bytes())
+}
+
+fn validate_selection_identity(manifest: &IrManifest) -> Result<(), String> {
+    let mut programs = manifest.settings.selected_programs.clone();
+    let mut drums = manifest.settings.selected_drums.clone();
+    if programs.iter().any(|value| *value > 127) || drums.iter().any(|value| *value > 127) {
+        return Err("IR selection bitmap contains a value outside MIDI 0..=127".into());
+    }
+    let original_programs = programs.clone();
+    let original_drums = drums.clone();
+    programs.sort_unstable();
+    programs.dedup();
+    drums.sort_unstable();
+    drums.dedup();
+    if programs != original_programs || drums != original_drums {
+        return Err("IR selection lists are not canonical sorted unique values".into());
+    }
+    if hex(&make_bitmap(&programs)) != manifest.program_bitmap
+        || hex(&make_bitmap(&drums)) != manifest.percussion_bitmap
+    {
+        return Err("IR bitmap does not match its normalized selection list".into());
+    }
+    let input = SelectionIdentityInput {
+        source_sf2_sha256: &manifest.source_sf2_sha256,
+        program_bitmap: &manifest.program_bitmap,
+        percussion_bitmap: &manifest.percussion_bitmap,
+        melodic_bank: manifest.settings.melodic_bank,
+        percussion_bank: manifest.settings.drum_bank,
+        percussion_preset: manifest.settings.drum_preset,
+        extraction_profile_version: manifest.extraction_profile_version,
+        sample_encoding: &manifest.settings.sample_encoding,
+    };
+    let identity = hash_bytes(&serde_json::to_vec(&input).map_err(|error| error.to_string())?);
+    if identity != manifest.selection_identity_sha256 {
+        return Err("IR Selection Identity SHA-256 mismatch".into());
+    }
+    if manifest.candidate_plugin_id != format!("org.functone.sf2.{}", &identity[..47]) {
+        return Err("IR Candidate Plugin ID does not match Selection Identity".into());
+    }
+    Ok(())
+}
+
+fn validate_selection_table(manifest: &IrManifest) -> Result<(), String> {
+    let expected_count = manifest
+        .settings
+        .selected_programs
+        .len()
+        .checked_add(manifest.settings.selected_drums.len())
+        .ok_or("IR selected sound count overflow")?;
+    if manifest.selections.len() != expected_count {
+        return Err("IR selection table does not match its Program/Drum selection lists".into());
+    }
+    for (index, selection) in manifest.selections.iter().enumerate() {
+        let valid = if let Some(program) = manifest.settings.selected_programs.get(index) {
+            selection.kind == "melodic_program"
+                && selection.bank == manifest.settings.melodic_bank
+                && selection.program == *program
+        } else {
+            let drum_index = index - manifest.settings.selected_programs.len();
+            selection.kind == "percussion_note"
+                && selection.bank == manifest.settings.drum_bank
+                && u16::from(selection.program) == manifest.settings.drum_preset
+                && manifest.settings.selected_drums.get(drum_index).is_some()
+        };
+        if !valid {
+            return Err(format!(
+                "IR selection {index} does not match its declared Program or percussion Preset"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_wav_header(path: &Path, sample: &IrSampleFile) -> Result<(), String> {
+    let mut file = File::open(path).map_err(|error| format!("cannot read Sample WAV: {error}"))?;
+    let mut header = [0_u8; 44];
+    file.read_exact(&mut header)
+        .map_err(|error| format!("truncated Sample WAV: {error}"))?;
+    let u16_at = |offset| u16::from_le_bytes([header[offset], header[offset + 1]]);
+    let u32_at =
+        |offset| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap_or([0; 4]));
+    let data_bytes = sample
+        .frames
+        .checked_mul(u32::from(sample.pcm_bits / 8))
+        .ok_or("WAV data length overflow")?;
+    let expected_size = 44_u64 + u64::from(data_bytes) + u64::from(data_bytes % 2);
+    let file_size = file.metadata().map_err(|error| error.to_string())?.len();
+    if &header[..4] != b"RIFF"
+        || &header[8..12] != b"WAVE"
+        || &header[12..16] != b"fmt "
+        || &header[36..40] != b"data"
+        || u64::from(u32_at(4)) + 8 != file_size
+        || u32_at(16) != 16
+        || u16_at(20) != 1
+        || u16_at(22) != 1
+        || u32_at(24) != sample.sample_rate
+        || u16_at(34) != u16::from(sample.pcm_bits)
+        || u32_at(40) != data_bytes
+        || expected_size != file_size
+    {
+        return Err(format!(
+            "Sample {} WAV format/size differs from IR metadata",
+            sample.sample_index
+        ));
+    }
+    Ok(())
+}
+
+fn checked_ir_file(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let path = root.join(name);
+    let meta =
+        fs::symlink_metadata(&path).map_err(|error| format!("cannot inspect {name}: {error}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_IR_JSON_BYTES {
+        return Err(format!(
+            "{name} must be a bounded regular file, not a symlink"
+        ));
+    }
+    Ok(path)
+}
+
+fn checked_ir_directory(root: &Path, name: &str) -> Result<PathBuf, String> {
+    let path = root.join(name);
+    let meta =
+        fs::symlink_metadata(&path).map_err(|error| format!("cannot inspect {name}: {error}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("{name} must be a real directory, not a symlink"));
+    }
+    Ok(path)
+}
+
+fn checked_sample_path(root: &Path, samples_dir: &Path, relative: &str) -> Result<PathBuf, String> {
+    let path = Path::new(relative);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err("IR Sample path must be a normalized relative path".into());
+    }
+    let mut current = root.to_path_buf();
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            return Err("invalid Sample path component".into());
+        };
+        current.push(part);
+        let meta = fs::symlink_metadata(&current)
+            .map_err(|error| format!("cannot inspect IR Sample path: {error}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("IR Sample paths may not contain symlinks".into());
+        }
+    }
+    let canonical = fs::canonicalize(&current)
+        .map_err(|error| format!("cannot resolve IR Sample path: {error}"))?;
+    if !canonical.starts_with(root) || !canonical.starts_with(samples_dir) || !canonical.is_file() {
+        return Err("IR Sample resolves outside its samples directory".into());
+    }
+    Ok(canonical)
+}
+
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let mut file =
+        File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let length = file.metadata().map_err(|error| error.to_string())?.len();
+    if length > limit || length > usize::MAX as u64 {
+        return Err(format!(
+            "{} exceeds the configured input limit",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if bytes.len() as u64 != length {
+        return Err(format!("{} changed while being read", path.display()));
+    }
+    Ok(bytes)
+}
+
+fn hash_file(path: &Path) -> Result<String, String> {
+    let mut file =
+        File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|error| format!("cannot hash {}: {error}", path.display()))?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn hash_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn valid_sha(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn make_bitmap(values: &[u8]) -> [u8; 16] {
+    let mut bitmap = [0_u8; 16];
+    for value in values {
+        bitmap[usize::from(*value) / 8] |= 1 << (*value % 8);
+    }
+    bitmap
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn find_generator(generators: &[IrGenerator], operator: u16) -> Option<&IrGenerator> {
+    generators
+        .iter()
+        .find(|generator| generator.operator == operator)
+}
+
+fn generator_value(zone: &IrZone, operator: u16) -> Option<i32> {
+    let instrument = find_generator(&zone.instrument_local_generators, operator)
+        .or_else(|| find_generator(&zone.instrument_global_generators, operator));
+    let preset = find_generator(&zone.preset_local_generators, operator)
+        .or_else(|| find_generator(&zone.preset_global_generators, operator));
+    let convert = |generator: &IrGenerator| match generator.amount {
+        IrAmount::Signed(value) => Some(i32::from(value)),
+        IrAmount::Unsigned(value) => Some(i32::from(value)),
+        IrAmount::Range(_) => None,
+    };
+    match (instrument.and_then(convert), preset.and_then(convert)) {
+        (Some(base), Some(add)) => base.checked_add(add),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    }
+}
+
+fn generator_substitution(zone: &IrZone, operator: u16) -> Option<i32> {
+    find_generator(&zone.instrument_local_generators, operator)
+        .or_else(|| find_generator(&zone.instrument_global_generators, operator))
+        .and_then(|generator| match generator.amount {
+            IrAmount::Signed(value) => Some(i32::from(value)),
+            IrAmount::Unsigned(value) => Some(i32::from(value)),
+            IrAmount::Range(_) => None,
+        })
+}
+
+fn generator_sample_mode(zone: &IrZone) -> Option<u16> {
+    generator_substitution(zone, 54).and_then(|value| u16::try_from(value).ok())
+}
+
+fn supported_generator(operator: u16) -> bool {
+    matches!(
+        operator,
+        0..=4 | 12 | 41 | 43 | 44 | 45 | 48 | 50 | 51 | 52 | 53 | 54 | 56 | 58
+    )
+}
+
+fn guest_source_hash() -> Result<String, String> {
+    let source_root = compiler_source_root();
+    let mut paths = vec![
+        PathBuf::from("guest/Cargo.toml"),
+        PathBuf::from("guest/Cargo.lock"),
+        PathBuf::from("guest/src/lib.rs"),
+        PathBuf::from("vendor/functone-plugin-api/Cargo.toml"),
+        PathBuf::from("vendor/functone-plugin-api/src/lib.rs"),
+        PathBuf::from("vendor/functone-plugin-sdk/Cargo.toml"),
+        PathBuf::from("vendor/functone-plugin-sdk/src/lib.rs"),
+    ];
+    paths.sort();
+    let mut hash = Sha256::new();
+    for path in paths {
+        let bytes = fs::read(source_root.join(&path))
+            .map_err(|error| format!("cannot read Guest source {}: {error}", path.display()))?;
+        let name = path.to_string_lossy();
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn compiler_source_root() -> PathBuf {
+    if let Some(path) = std::env::var_os("FUNCTONE_SF2_COMPILER_SOURCE_DIR") {
+        return PathBuf::from(path);
+    }
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(prefix) = executable.parent().and_then(Path::parent) {
+            let installed = prefix.join("share/functone-sf2/compiler");
+            if installed.join("guest/Cargo.toml").is_file() {
+                return installed;
+            }
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn command_version(command: &str) -> Result<String, String> {
+    let result = Command::new(command)
+        .arg("--version")
+        .output()
+        .map_err(|error| format!("cannot run {command} --version: {error}"))?;
+    if !result.status.success() {
+        return Err(format!("{command} --version failed"));
+    }
+    Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
+}
+
+fn make_stage(parent: &Path, leaf: &std::ffi::OsStr) -> Result<PathBuf, String> {
+    let name = leaf.to_string_lossy();
+    for _ in 0..32 {
+        let index = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".{name}.sf2-build-{}-{index}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("cannot create Bundle staging directory: {error}")),
+        }
+    }
+    Err("cannot allocate unique Bundle staging directory".into())
+}
+
+fn write_new(path: PathBuf, bytes: &[u8]) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    file.sync_all()
+        .map_err(|error| format!("cannot sync {}: {error}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn synthetic_ir(root: &Path, pcm: &[i16]) -> Result<(), String> {
+        let samples_dir = root.join("samples");
+        fs::create_dir_all(&samples_dir).map_err(|error| error.to_string())?;
+        let sample_path = samples_dir.join("sample-00000.wav");
+        let data = pcm
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36_u32 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&48_000_u32.to_le_bytes());
+        wav.extend_from_slice(&96_000_u32.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        fs::write(&sample_path, &wav).map_err(|error| error.to_string())?;
+        let sample_sha256 = hash_bytes(&wav);
+        let mut programs = [0_u8; 16];
+        programs[0] = 1;
+        let percussion = [0_u8; 16];
+        let program_bitmap = hex(&programs);
+        let percussion_bitmap = hex(&percussion);
+        let identity = hash_bytes(
+            &serde_json::to_vec(&SelectionIdentityInput {
+                source_sf2_sha256: &"11".repeat(32),
+                program_bitmap: &program_bitmap,
+                percussion_bitmap: &percussion_bitmap,
+                melodic_bank: 0,
+                percussion_bank: 128,
+                percussion_preset: 0,
+                extraction_profile_version: 1,
+                sample_encoding: "PCM16",
+            })
+            .map_err(|error| error.to_string())?,
+        );
+        let zone = IrZone {
+            instrument_index: 0,
+            instrument_name: "synthetic".into(),
+            sample_index: 0,
+            key_range: [0, 127],
+            velocity_range: [1, 127],
+            preset_global_generators: Vec::new(),
+            preset_local_generators: Vec::new(),
+            instrument_global_generators: Vec::new(),
+            instrument_local_generators: Vec::new(),
+            generator_resolution_inputs: Vec::new(),
+            sample_header: IrSampleHeader {
+                name: "synthetic".into(),
+                sample_rate: 48_000,
+                original_pitch: 69,
+                pitch_correction: 0,
+                linked_sample_index: 0,
+                sample_type: "mono".into(),
+                source_range: [0, pcm.len() as u32],
+                loop_range: [0, pcm.len() as u32],
+            },
+            effective_sample_range: [0, pcm.len() as u32],
+            effective_loop_range: None,
+            unsupported_modulators: Vec::new(),
+        };
+        let selection = IrSelection {
+            kind: "melodic_program".into(),
+            bank: 0,
+            program: 0,
+            name: "Synthetic One-shot".into(),
+            preset_index: 0,
+            zones: vec![zone],
+        };
+        let sample = IrSampleFile {
+            sample_index: 0,
+            file: "samples/sample-00000.wav".into(),
+            sample_rate: 48_000,
+            frames: pcm.len() as u32,
+            pcm_bits: 16,
+            sha256: sample_sha256,
+            sample_type: "mono".into(),
+            linked_sample_index: 0,
+            source_range: [0, pcm.len() as u32],
+            loop_range: [0, pcm.len() as u32],
+        };
+        let manifest = IrManifest {
+            ir_schema_version: 1,
+            extraction_profile_version: 1,
+            compiler_version: "0.1.0".into(),
+            source_sf2_sha256: "11".repeat(32),
+            source: IrSource {
+                name: "Synthetic".into(),
+                version_major: 2,
+                version_minor: 4,
+                sound_engine: "EMU8000".into(),
+                copyright: None,
+                software: None,
+                has_sm24: false,
+                preset_count: 1,
+                instrument_count: 1,
+                sample_count: 1,
+            },
+            program_bitmap,
+            percussion_bitmap,
+            settings: IrSettings {
+                melodic_bank: 0,
+                drum_bank: 128,
+                drum_preset: 0,
+                sample_encoding: "PCM16".into(),
+                selected_programs: vec![0],
+                selected_drums: Vec::new(),
+            },
+            selection_identity_sha256: identity.clone(),
+            candidate_plugin_id: format!("org.functone.sf2.{}", &identity[..47]),
+            selections: vec![selection.clone()],
+            samples: vec![sample],
+            unsupported_features: vec![
+                "synthetic fixture uses the SF2 one-shot approximation".into()
+            ],
+            warnings: Vec::new(),
+        };
+        fs::write(
+            root.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        fs::write(
+            root.join("instruments.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "ir_schema_version": 1,
+                "selections": [selection]
+            }))
+            .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn builds_a_bounded_abi_v1_bundle_deterministically_from_pcm16() {
+        let source = TempDir::new().unwrap();
+        synthetic_ir(source.path(), &[-32768, -1, 0, 1, 32767, 1000, -1000, 0]).unwrap();
+        if let Some(output) = std::env::var_os("SF2_TEST_IR_DIR") {
+            let output = PathBuf::from(output);
+            fs::create_dir(&output).expect("SF2_TEST_IR_DIR must name a new directory");
+            fs::create_dir(output.join("samples")).unwrap();
+            for relative in [
+                "manifest.json",
+                "instruments.json",
+                "samples/sample-00000.wav",
+            ] {
+                fs::copy(source.path().join(relative), output.join(relative)).unwrap();
+            }
+        }
+        let options = CompileOptions {
+            selection_index: None,
+            zone_index: None,
+            approximate: true,
+            ignore_loop: false,
+        };
+        let first_parent = TempDir::new().unwrap();
+        let second_parent = TempDir::new().unwrap();
+        let first = compile(
+            source.path(),
+            &first_parent.path().join("one-shot"),
+            &options,
+        )
+        .unwrap();
+        let second = compile(
+            source.path(),
+            &second_parent.path().join("one-shot"),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(first.plan.plugin_id, second.plan.plugin_id);
+        assert_eq!(first.module_sha256, second.module_sha256);
+        assert_eq!(first.manifest_sha256, second.manifest_sha256);
+        assert_eq!(
+            first.plan.plugin_build_identity_sha256,
+            second.plan.plugin_build_identity_sha256
+        );
+        assert!(first.module_bytes < MAX_MODULE_BYTES);
+        assert_eq!(first.guest_memory_limit_bytes, MAX_GUEST_MEMORY_BYTES);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(first.output.join("plugin.json")).unwrap()).unwrap();
+        assert_eq!(manifest["reproducibility"], "impure");
+        assert_eq!(manifest["audio"]["outputs"][0]["channels"][0], 1);
+        assert_eq!(
+            hash_file(&first.output.join("module.wasm")).unwrap(),
+            first.module_sha256
+        );
+        let provenance: serde_json::Value =
+            serde_json::from_slice(&fs::read(first.output.join("provenance.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            provenance["selection_identity_sha256"],
+            first.plan.selection_identity_sha256
+        );
+        assert_eq!(provenance["module_sha256"], first.module_sha256);
+        if let Ok(host) = std::env::var("SF2_FUNCTONE_BIN") {
+            host_integration_smoke(Path::new(&host), &first.output, &first.plan.plugin_id).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_changed_ir_sample_hash_before_guest_build() {
+        let source = TempDir::new().unwrap();
+        synthetic_ir(source.path(), &[0, 1, -1]).unwrap();
+        let path = source.path().join("samples/sample-00000.wav");
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[44] ^= 1;
+        fs::write(path, bytes).unwrap();
+        let error = plan(
+            source.path(),
+            &CompileOptions {
+                selection_index: None,
+                zone_index: None,
+                approximate: true,
+                ignore_loop: false,
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("SHA-256 mismatch"));
+    }
+
+    #[test]
+    fn planning_reports_approximation_and_loop_requires_explicit_ignore() {
+        let source = TempDir::new().unwrap();
+        synthetic_ir(source.path(), &[0, 100, 0]).unwrap();
+        let options = CompileOptions {
+            selection_index: None,
+            zone_index: None,
+            approximate: false,
+            ignore_loop: false,
+        };
+        assert!(
+            plan(source.path(), &options)
+                .unwrap()
+                .approximation_required
+        );
+        assert!(
+            compile(source.path(), &source.path().join("not-built"), &options)
+                .unwrap_err()
+                .contains("pass --approximate")
+        );
+
+        let manifest_path = source.path().join("manifest.json");
+        let instruments_path = source.path().join("instruments.json");
+        for path in [&manifest_path, &instruments_path] {
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            document["selections"][0]["zones"][0]["instrument_local_generators"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"operator":54,"amount":{"kind":"signed","value":1}}));
+            fs::write(path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+        }
+        assert!(plan(source.path(), &options)
+            .unwrap_err()
+            .contains("--ignore-loop --approximate"));
+        let accepted = CompileOptions {
+            approximate: true,
+            ignore_loop: true,
+            ..options
+        };
+        assert!(plan(source.path(), &accepted)
+            .unwrap()
+            .ignored_features
+            .iter()
+            .any(|feature| feature.contains("explicitly ignored")));
+    }
+
+    #[test]
+    fn rejects_ir_sample_path_traversal() {
+        let source = TempDir::new().unwrap();
+        synthetic_ir(source.path(), &[0, 1, -1]).unwrap();
+        let manifest_path = source.path().join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["samples"][0]["file"] = serde_json::json!("../outside.wav");
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let error = plan(
+            source.path(),
+            &CompileOptions {
+                selection_index: None,
+                zone_index: None,
+                approximate: true,
+                ignore_loop: false,
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("normalized relative path"));
+    }
+
+    #[test]
+    fn percussion_note_identity_is_separate_from_sample_root_key() {
+        let source = TempDir::new().unwrap();
+        synthetic_ir(source.path(), &[0, 1, -1]).unwrap();
+        let manifest_path = source.path().join("manifest.json");
+        let instruments_path = source.path().join("instruments.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        let mut instruments: serde_json::Value =
+            serde_json::from_slice(&fs::read(&instruments_path).unwrap()).unwrap();
+        manifest["program_bitmap"] = serde_json::json!("0".repeat(32));
+        let mut percussion = [0_u8; 16];
+        percussion[51 / 8] |= 1 << (51 % 8);
+        manifest["percussion_bitmap"] = serde_json::json!(hex(&percussion));
+        manifest["settings"]["selected_programs"] = serde_json::json!([]);
+        manifest["settings"]["selected_drums"] = serde_json::json!([51]);
+        manifest["selections"][0]["kind"] = serde_json::json!("percussion_note");
+        manifest["selections"][0]["bank"] = serde_json::json!(128);
+        manifest["selections"][0]["zones"][0]["key_range"] = serde_json::json!([51, 51]);
+        instruments["selections"] = manifest["selections"].clone();
+        let identity_input = SelectionIdentityInput {
+            source_sf2_sha256: manifest["source_sf2_sha256"].as_str().unwrap(),
+            program_bitmap: manifest["program_bitmap"].as_str().unwrap(),
+            percussion_bitmap: manifest["percussion_bitmap"].as_str().unwrap(),
+            melodic_bank: 0,
+            percussion_bank: 128,
+            percussion_preset: 0,
+            extraction_profile_version: 1,
+            sample_encoding: "PCM16",
+        };
+        let identity = hash_bytes(&serde_json::to_vec(&identity_input).unwrap());
+        manifest["selection_identity_sha256"] = serde_json::json!(identity);
+        manifest["candidate_plugin_id"] =
+            serde_json::json!(format!("org.functone.sf2.{}", &identity[..47]));
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &instruments_path,
+            serde_json::to_vec_pretty(&instruments).unwrap(),
+        )
+        .unwrap();
+        let plan = plan(
+            source.path(),
+            &CompileOptions {
+                selection_index: None,
+                zone_index: None,
+                approximate: true,
+                ignore_loop: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.selected_percussion_note, Some(51));
+        assert_eq!(plan.selected_key_range, [51, 51]);
+    }
+
+    fn synthetic_ir24(root: &Path, pcm: &[i32]) -> Result<(), String> {
+        synthetic_ir(root, &vec![0_i16; pcm.len()])?;
+        let data = pcm
+            .iter()
+            .flat_map(|value| value.to_le_bytes()[..3].to_vec())
+            .collect::<Vec<_>>();
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36_u32 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&48_000_u32.to_le_bytes());
+        wav.extend_from_slice(&144_000_u32.to_le_bytes());
+        wav.extend_from_slice(&3_u16.to_le_bytes());
+        wav.extend_from_slice(&24_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        fs::write(root.join("samples/sample-00000.wav"), &wav)
+            .map_err(|error| error.to_string())?;
+        let mut manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join("manifest.json")).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        manifest["source"]["has_sm24"] = serde_json::json!(true);
+        manifest["settings"]["sample_encoding"] = serde_json::json!("PCM24");
+        manifest["samples"][0]["pcm_bits"] = serde_json::json!(24);
+        manifest["samples"][0]["sha256"] = serde_json::json!(hash_bytes(&wav));
+        let identity_input = SelectionIdentityInput {
+            source_sf2_sha256: manifest["source_sf2_sha256"]
+                .as_str()
+                .ok_or("source hash missing")?,
+            program_bitmap: manifest["program_bitmap"]
+                .as_str()
+                .ok_or("program bitmap missing")?,
+            percussion_bitmap: manifest["percussion_bitmap"]
+                .as_str()
+                .ok_or("percussion bitmap missing")?,
+            melodic_bank: manifest["settings"]["melodic_bank"]
+                .as_u64()
+                .ok_or("melodic bank missing")? as u16,
+            percussion_bank: manifest["settings"]["drum_bank"]
+                .as_u64()
+                .ok_or("drum bank missing")? as u16,
+            percussion_preset: manifest["settings"]["drum_preset"]
+                .as_u64()
+                .ok_or("drum preset missing")? as u16,
+            extraction_profile_version: 1,
+            sample_encoding: "PCM24",
+        };
+        let identity =
+            hash_bytes(&serde_json::to_vec(&identity_input).map_err(|error| error.to_string())?);
+        manifest["selection_identity_sha256"] = serde_json::json!(identity);
+        manifest["candidate_plugin_id"] =
+            serde_json::json!(format!("org.functone.sf2.{}", &identity[..47]));
+        fs::write(
+            root.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn builds_pcm24_sample_guest_and_preserves_conversion_when_host_is_available() {
+        let source = TempDir::new().unwrap();
+        let pcm = [-8_388_608_i32, -1, 0, 1, 8_388_607, 65_537, -65_537, 0];
+        synthetic_ir24(source.path(), &pcm).unwrap();
+        let parent = TempDir::new().unwrap();
+        let result = compile(
+            source.path(),
+            &parent.path().join("pcm24-plugin"),
+            &CompileOptions {
+                selection_index: None,
+                zone_index: None,
+                approximate: true,
+                ignore_loop: false,
+            },
+        )
+        .unwrap();
+        eprintln!(
+            "SF2 synthetic Guest: module={} bytes, embedded_pcm={} bytes, guest_memory_limit={} bytes",
+            result.module_bytes,
+            result.plan.embedded_pcm_bytes,
+            result.guest_memory_limit_bytes
+        );
+        let host = std::env::var("SF2_FUNCTONE_BIN");
+        let Ok(host) = host else { return };
+        let output = TempDir::new().unwrap();
+        let wav = output.path().join("pcm24.wav");
+        let run = std::process::Command::new(host)
+            .args(["plugin", "test"])
+            .arg(&result.output)
+            .args([
+                "--sample-rate",
+                "48000",
+                "--frames",
+                "64",
+                "--frequency",
+                "440",
+                "--velocity",
+                "1",
+                "--seed",
+                "0",
+                "-o",
+            ])
+            .arg(&wav)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let bytes = fs::read(wav).unwrap();
+        let data = &bytes[44..];
+        for (frame, value) in pcm.into_iter().enumerate() {
+            assert_eq!(&data[frame * 3..frame * 3 + 3], &value.to_le_bytes()[..3]);
+        }
+        assert!(data[pcm.len() * 3..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn process_block_sizes_and_sample_end_are_consistent_in_the_host() {
+        let host = match std::env::var("SF2_FUNCTONE_BIN") {
+            Ok(path) => path,
+            Err(_) => return,
+        };
+        let source = TempDir::new().unwrap();
+        let pcm = (0..8193)
+            .map(|index| ((index * 211) % 65_536) as u16 as i16)
+            .collect::<Vec<_>>();
+        synthetic_ir(source.path(), &pcm).unwrap();
+        let parent = TempDir::new().unwrap();
+        let result = compile(
+            source.path(),
+            &parent.path().join("block-test-plugin"),
+            &CompileOptions {
+                selection_index: None,
+                zone_index: None,
+                approximate: true,
+                ignore_loop: false,
+            },
+        )
+        .unwrap();
+        let temporary = TempDir::new().unwrap();
+        for frames in [1_usize, 64, 512, 2048, 4096, pcm.len(), pcm.len() + 807] {
+            let wav = temporary.path().join(format!("{frames}.wav"));
+            let output = std::process::Command::new(&host)
+                .args(["plugin", "test"])
+                .arg(&result.output)
+                .args([
+                    "--sample-rate",
+                    "48000",
+                    "--frames",
+                    &frames.to_string(),
+                    "--frequency",
+                    "440",
+                    "--velocity",
+                    "1",
+                    "--seed",
+                    "0",
+                    "-o",
+                ])
+                .arg(&wav)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let bytes = fs::read(wav).unwrap();
+            let data = &bytes[44..];
+            for frame in 0..frames {
+                let expected = pcm
+                    .get(frame)
+                    .map_or(0_i32, |sample| i32::from(*sample) * 256)
+                    .to_le_bytes();
+                assert_eq!(&data[frame * 3..frame * 3 + 3], &expected[..3]);
+            }
+        }
+        for sample_rate in [44_100_u32, 96_000] {
+            let wav = temporary.path().join(format!("rate-{sample_rate}.wav"));
+            let output = std::process::Command::new(&host)
+                .args(["plugin", "test"])
+                .arg(&result.output)
+                .args([
+                    "--sample-rate",
+                    &sample_rate.to_string(),
+                    "--frames",
+                    "64",
+                    "--frequency",
+                    "440",
+                    "--velocity",
+                    "1",
+                    "--seed",
+                    "0",
+                    "-o",
+                ])
+                .arg(&wav)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let bytes = fs::read(wav).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+                sample_rate
+            );
+            assert_eq!(
+                u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
+                64 * 3
+            );
+        }
+        let octave = temporary.path().join("octave.wav");
+        let output = std::process::Command::new(&host)
+            .args(["plugin", "test"])
+            .arg(&result.output)
+            .args([
+                "--sample-rate",
+                "48000",
+                "--frames",
+                "64",
+                "--frequency",
+                "880",
+                "--velocity",
+                "1",
+                "--seed",
+                "0",
+                "-o",
+            ])
+            .arg(&octave)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let octave_bytes = fs::read(octave).unwrap();
+        for frame in 0..64 {
+            let expected = pcm
+                .get(frame * 2)
+                .map_or(0_i32, |sample| i32::from(*sample) * 256)
+                .to_le_bytes();
+            assert_eq!(
+                &octave_bytes[44 + frame * 3..47 + frame * 3],
+                &expected[..3]
+            );
+        }
+        let half_velocity = temporary.path().join("half-velocity.wav");
+        let output = std::process::Command::new(&host)
+            .args(["plugin", "test"])
+            .arg(&result.output)
+            .args([
+                "--sample-rate",
+                "48000",
+                "--frames",
+                "64",
+                "--frequency",
+                "440",
+                "--velocity",
+                "0.5",
+                "--seed",
+                "0",
+                "-o",
+            ])
+            .arg(&half_velocity)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let half_bytes = fs::read(half_velocity).unwrap();
+        for frame in 0..64 {
+            let expected = pcm
+                .get(frame)
+                .map_or(0_i32, |sample| i32::from(*sample) * 128)
+                .to_le_bytes();
+            assert_eq!(&half_bytes[44 + frame * 3..47 + frame * 3], &expected[..3]);
+        }
+    }
+
+    fn host_integration_smoke(host: &Path, bundle: &Path, plugin_id: &str) -> Result<(), String> {
+        let temporary = TempDir::new().map_err(|error| error.to_string())?;
+        let store = temporary.path().join("plugin-store");
+        fs::create_dir(&store).map_err(|error| error.to_string())?;
+        let output = std::process::Command::new(host)
+            .args(["plugin", "inspect"])
+            .arg(bundle)
+            .arg("--json")
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .output()
+            .map_err(|error| format!("could not run Host inspect: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Host plugin inspect failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let inspected: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|error| format!("invalid Host inspect JSON: {error}"))?;
+        if inspected["plugin_id"] != plugin_id {
+            return Err("Host inspected an unexpected Plugin ID".into());
+        }
+
+        let wav_a = temporary.path().join("plugin-test-a.wav");
+        let wav_b = temporary.path().join("plugin-test-b.wav");
+        for path in [&wav_a, &wav_b] {
+            let result = std::process::Command::new(host)
+                .args(["plugin", "test"])
+                .arg(bundle)
+                .args([
+                    "--sample-rate",
+                    "48000",
+                    "--frames",
+                    "64",
+                    "--frequency",
+                    "440",
+                    "--velocity",
+                    "1",
+                    "--seed",
+                    "0",
+                    "-o",
+                ])
+                .arg(path)
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .output()
+                .map_err(|error| format!("could not run Host Plugin test: {error}"))?;
+            if !result.status.success() {
+                return Err(format!(
+                    "Host plugin test failed: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                ));
+            }
+        }
+        if hash_file(&wav_a)? != hash_file(&wav_b)? {
+            return Err("Host Plugin test is not deterministic".into());
+        }
+        let bytes = fs::read(&wav_a).map_err(|error| error.to_string())?;
+        if bytes.get(0..4) != Some(b"RIFF") || bytes.get(34..36) != Some(&24_u16.to_le_bytes()) {
+            return Err("Host Plugin test did not produce a PCM24 WAV".into());
+        }
+        let data = bytes.get(44..).ok_or("Host Plugin test WAV is truncated")?;
+        let expected = [-32768_i16, -1, 0, 1, 32767, 1000, -1000, 0];
+        for (frame, value) in expected.into_iter().enumerate() {
+            let at = frame * 3;
+            let actual = &data[at..at + 3];
+            let expected_i24 = i32::from(value) * 256;
+            let expected_bytes = expected_i24.to_le_bytes();
+            if actual != &expected_bytes[..3] {
+                return Err(format!(
+                    "PCM16-to-Q4.28 Host sample mismatch at frame {frame}"
+                ));
+            }
+        }
+        if data[expected.len() * 3..].iter().any(|byte| *byte != 0) {
+            return Err("Guest did not output silence after Sample End".into());
+        }
+
+        let install = std::process::Command::new(host)
+            .args(["plugin", "install"])
+            .arg(bundle)
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !install.status.success() {
+            return Err(format!(
+                "Host Plugin install failed: {}",
+                String::from_utf8_lossy(&install.stderr)
+            ));
+        }
+        let verify_version = std::process::Command::new(host)
+            .args([
+                "plugin",
+                "verify",
+                plugin_id,
+                "--version",
+                PLUGIN_VERSION,
+                "--json",
+            ])
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !verify_version.status.success() {
+            return Err(format!(
+                "Host installed Plugin verify failed: {}",
+                String::from_utf8_lossy(&verify_version.stderr)
+            ));
+        }
+
+        let project_temp = TempDir::new().map_err(|error| error.to_string())?;
+        let template = include_str!("../examples/one-shot-project.template.json");
+        let mut project: serde_json::Value = serde_json::from_str(template)
+            .map_err(|error| format!("invalid one-shot Project template: {error}"))?;
+        let plugin_parameters = project["graphs"]["plugin_voice"]["nodes"]["plugin"]["parameters"]
+            .as_object_mut()
+            .ok_or("Project template lacks Plugin parameters")?;
+        plugin_parameters.insert(
+            "plugin_id".into(),
+            serde_json::json!({"kind":"literal","value":plugin_id}),
+        );
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(bundle.join("plugin.json")).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        plugin_parameters.insert(
+            "plugin_version".into(),
+            serde_json::json!({"kind":"literal","value":manifest["plugin_version"]}),
+        );
+        plugin_parameters.insert(
+            "module_sha256".into(),
+            serde_json::json!({"kind":"literal","value":manifest["sha256"]}),
+        );
+        let project_path = project_temp.path().join("one-shot.json");
+        fs::write(
+            &project_path,
+            serde_json::to_vec_pretty(&project).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let explicit = format!("{plugin_id}={}", bundle.display());
+        let validate = std::process::Command::new(host)
+            .args(["project", "validate"])
+            .arg(&project_path)
+            .arg("--plugin-bundle")
+            .arg(&explicit)
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !validate.status.success() {
+            return Err(format!(
+                "Host Project validation failed: {}",
+                String::from_utf8_lossy(&validate.stderr)
+            ));
+        }
+        let render_a = project_temp.path().join("render-a.wav");
+        let render_b = project_temp.path().join("render-b.wav");
+        for render_path in [&render_a, &render_b] {
+            let rendered = std::process::Command::new(host)
+                .args(["project", "render"])
+                .arg(&project_path)
+                .arg("--plugin-bundle")
+                .arg(&explicit)
+                .arg("-o")
+                .arg(render_path)
+                .env("FUNCTONE_PLUGIN_DIR", &store)
+                .output()
+                .map_err(|error| error.to_string())?;
+            if !rendered.status.success() {
+                return Err(format!(
+                    "Host Project render failed: {}",
+                    String::from_utf8_lossy(&rendered.stderr)
+                ));
+            }
+        }
+        if hash_file(&render_a)? != hash_file(&render_b)? {
+            return Err("Host Project render is not deterministic".into());
+        }
+        let installed_validate = std::process::Command::new(host)
+            .args(["project", "validate"])
+            .arg(&project_path)
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !installed_validate.status.success() {
+            return Err(format!(
+                "installed Plugin validation failed: {}",
+                String::from_utf8_lossy(&installed_validate.stderr)
+            ));
+        }
+        let range_path = project_temp.path().join("range.wav");
+        let ranged = std::process::Command::new(host)
+            .args(["project", "render"])
+            .arg(&project_path)
+            .arg("--plugin-bundle")
+            .arg(&explicit)
+            .args(["--range", "0s:0.5s", "-o"])
+            .arg(&range_path)
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !ranged.status.success() {
+            return Err(format!(
+                "Host Exact Range render failed: {}",
+                String::from_utf8_lossy(&ranged.stderr)
+            ));
+        }
+        let full_bytes = fs::read(&render_a).map_err(|error| error.to_string())?;
+        let range_bytes = fs::read(&range_path).map_err(|error| error.to_string())?;
+        if full_bytes.get(0..4) != Some(b"RIFF")
+            || range_bytes.get(0..4) != Some(b"RIFF")
+            || range_bytes.get(40..44) != Some(&(24_000_u32 * 3).to_le_bytes())
+            || full_bytes.get(44..44 + 24_000 * 3) != range_bytes.get(44..)
+        {
+            return Err("Host Exact Range PCM does not match the full render prefix".into());
+        }
+        let stems_request = project_temp.path().join("stems.json");
+        fs::write(
+            &stems_request,
+            r#"{"stem_request_version":1,"graph_id":"main","stems":[{"id":"voice","node_id":"voice","port_id":"audio"}]}"#,
+        )
+        .map_err(|error| error.to_string())?;
+        let stem_dir = project_temp.path().join("stems");
+        let stems = std::process::Command::new(host)
+            .args(["stems", "render"])
+            .arg(&project_path)
+            .arg("--request")
+            .arg(&stems_request)
+            .arg("--output-dir")
+            .arg(&stem_dir)
+            .arg("--plugin-bundle")
+            .arg(&explicit)
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !stems.status.success() {
+            return Err(format!(
+                "Host Stem render failed: {}",
+                String::from_utf8_lossy(&stems.stderr)
+            ));
+        }
+        let node_path = project_temp.path().join("node.wav");
+        let node = std::process::Command::new(host)
+            .args(["project", "render"])
+            .arg(&project_path)
+            .arg("--plugin-bundle")
+            .arg(&explicit)
+            .args(["--node", "voice", "--port", "audio", "-o"])
+            .arg(&node_path)
+            .env("FUNCTONE_PLUGIN_DIR", &store)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !node.status.success() {
+            return Err(format!(
+                "Host Node Output failed: {}",
+                String::from_utf8_lossy(&node.stderr)
+            ));
+        }
+        if hash_file(&node_path)? != hash_file(&render_a)?
+            || hash_file(&stem_dir.join("voice.wav"))? != hash_file(&render_a)?
+        {
+            return Err("Host Node/Stem output does not match the full render".into());
+        }
+        Ok(())
+    }
+}

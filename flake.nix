@@ -10,7 +10,10 @@
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forSystems = nixpkgs.lib.genAttrs systems;
       pkgsFor = forSystems (system: import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; });
-      rustFor = pkgs: pkgs.rust-bin.stable."1.85.1".default.override { extensions = [ "rustfmt" "clippy" ]; };
+      rustFor = pkgs: pkgs.rust-bin.stable."1.85.1".default.override {
+        extensions = [ "rustfmt" "clippy" ];
+        targets = [ "wasm32-unknown-unknown" ];
+      };
       packageFor = system:
         let
           pkgs = pkgsFor.${system};
@@ -23,6 +26,17 @@
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildType = "release";
           cargoTestType = "release";
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          postInstall = ''
+            compiler_data="$out/share/functone-sf2/compiler"
+            mkdir -p "$compiler_data/vendor"
+            cp -r ${self}/guest "$compiler_data/guest"
+            cp -r ${self}/vendor/functone-plugin-api "$compiler_data/vendor/functone-plugin-api"
+            cp -r ${self}/vendor/functone-plugin-sdk "$compiler_data/vendor/functone-plugin-sdk"
+            rm -rf "$compiler_data/guest/target"
+            wrapProgram "$out/bin/functone-sf2" \
+              --prefix PATH : ${pkgs.lib.makeBinPath [ rust ]}
+          '';
           meta = {
             description = "SoundFont 2 analysis and instrument extraction for Functone";
             homepage = "https://github.com/ohac/functone-sf2";
