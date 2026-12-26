@@ -62,6 +62,10 @@ fixture PCM payload sizes, not total WASM Module sizes.
   explicit opt-in and unsupported source features are reported.
 - Loop Until Release is bounded by ABI `gate_frames`; it is not a general
   Note-Off event stream. Host and Guest envelopes can both shape the signal.
+- Zone descriptors carry independent Loop, Envelope, tuning, and gain state,
+  but a dedicated Host fixture with simultaneously matching Zones that use
+  different Loop/Envelope settings remains outstanding. The existing loop and
+  envelope Host fixture is single-Zone.
 - No licensed real SoundFont was used. Local files found in unrelated Python
   virtual environments did not have verified terms; no external audio was
   downloaded.
