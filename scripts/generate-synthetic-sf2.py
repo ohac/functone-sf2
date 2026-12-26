@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Create a tiny self-authored SF2 fixture for Nix integration checks."""
+
+from __future__ import annotations
+
+import struct
+import sys
+from pathlib import Path
+
+
+def chunk(kind: bytes, payload: bytes) -> bytes:
+    result = kind + struct.pack("<I", len(payload)) + payload
+    return result + (b"\0" if len(payload) & 1 else b"")
+
+
+def list_chunk(kind: bytes, children: bytes) -> bytes:
+    return chunk(b"LIST", kind + children)
+
+
+def name(value: str, length: int = 20) -> bytes:
+    encoded = value.encode("ascii")[:length]
+    return encoded + bytes(length - len(encoded))
+
+
+def record(fmt: str, *values: object) -> bytes:
+    return struct.pack("<" + fmt, *values)
+
+
+def make_sf2(variant: bool = False) -> bytes:
+    info = b"".join([
+        chunk(b"ifil", record("HH", 2, 1)),
+        chunk(b"isng", b"EMU8000\0"),
+        chunk(b"INAM", b"Functone synthetic drum fixture\0"),
+    ])
+    # Deterministic signed PCM with a short transient and low-level tail, plus
+    # the guard samples required by the SF2 sample pool convention.
+    pcm = [0, 12000 + int(variant), -9000, 6000, -4000, 2500, -1500, 900,
+           -500, 300, -180, 100, -60, 30, -15, 0] + [0] * 46
+    smpl = struct.pack("<" + "h" * len(pcm), *pcm)
+    sdta = chunk(b"smpl", smpl)
+
+    phdr = b"".join([
+        record("20sHHHIII", name("Synthetic Ride"), 0, 128, 0, 0, 0, 0),
+        record("20sHHHIII", name("EOP"), 0, 0, 1, 0, 0, 0),
+    ])
+    pbag = record("HH", 0, 0) + record("HH", 1, 0)
+    pmod = bytes(10)
+    pgen = record("HH", 41, 0)
+    inst = record("20sH", name("Synthetic Ride Instrument"), 0) + record("20sH", name("EOI"), 1)
+    ibag = record("HH", 0, 0) + record("HH", 2, 0)
+    imod = bytes(10)
+    key_range = 51 | (52 << 8)
+    igen = record("HH", 43, key_range) + record("HH", 53, 0)
+    shdr = b"".join([
+        record("20sIIIIIBbHH", name("Synthetic Ride Sample"), 0, 16, 0, 16, 48000, 51, 0, 0, 1),
+        record("20sIIIIIBbHH", name("EOS"), len(pcm), len(pcm), len(pcm), len(pcm), 48000, 0, 0, 0, 1),
+    ])
+    pdta = b"".join([
+        chunk(b"phdr", phdr), chunk(b"pbag", pbag), chunk(b"pmod", pmod),
+        chunk(b"pgen", pgen), chunk(b"inst", inst), chunk(b"ibag", ibag),
+        chunk(b"imod", imod), chunk(b"igen", igen), chunk(b"shdr", shdr),
+    ])
+    body = b"sfbk" + list_chunk(b"INFO", info) + list_chunk(b"sdta", sdta) + list_chunk(b"pdta", pdta)
+    return chunk(b"RIFF", body)
+
+
+def main() -> int:
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--variant"):
+        print("usage: generate-synthetic-sf2.py OUTPUT.sf2 [--variant]", file=sys.stderr)
+        return 2
+    target = Path(sys.argv[1])
+    target.write_bytes(make_sf2("--variant" in sys.argv[2:]))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

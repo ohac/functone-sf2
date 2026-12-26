@@ -413,7 +413,6 @@ impl LoadedIr {
         };
         let zone = selection.zones[zone_index].clone();
         if zone.key_range[0] > zone.key_range[1]
-            || zone.velocity_range[0] == 0
             || zone.velocity_range[0] > zone.velocity_range[1]
             || zone.effective_sample_range[0] >= zone.effective_sample_range[1]
         {
@@ -948,10 +947,30 @@ fn validate_selection_identity(manifest: &IrManifest) -> Result<(), String> {
         sample_encoding: &manifest.settings.sample_encoding,
     };
     let identity = hash_bytes(&serde_json::to_vec(&input).map_err(|error| error.to_string())?);
-    if identity != manifest.selection_identity_sha256 {
+    // SF1 v1 stored PCM16/PCM24 in upper case in the Manifest but used a
+    // lower-case string in the Selection Identity input. Accept both exact
+    // historical encodings while continuing to verify every other field.
+    let lower_encoding = manifest.settings.sample_encoding.to_ascii_lowercase();
+    let legacy_identity = hash_bytes(
+        &serde_json::to_vec(&SelectionIdentityInput {
+            source_sf2_sha256: &manifest.source_sf2_sha256,
+            program_bitmap: &manifest.program_bitmap,
+            percussion_bitmap: &manifest.percussion_bitmap,
+            melodic_bank: manifest.settings.melodic_bank,
+            percussion_bank: manifest.settings.drum_bank,
+            percussion_preset: manifest.settings.drum_preset,
+            extraction_profile_version: manifest.extraction_profile_version,
+            sample_encoding: &lower_encoding,
+        })
+        .map_err(|error| error.to_string())?,
+    );
+    if identity != manifest.selection_identity_sha256
+        && legacy_identity != manifest.selection_identity_sha256
+    {
         return Err("IR Selection Identity SHA-256 mismatch".into());
     }
-    if manifest.candidate_plugin_id != format!("org.functone.sf2.{}", &identity[..47]) {
+    let selected_identity = &manifest.selection_identity_sha256;
+    if manifest.candidate_plugin_id != format!("org.functone.sf2.{}", &selected_identity[..47]) {
         return Err("IR Candidate Plugin ID does not match Selection Identity".into());
     }
     Ok(())
@@ -1491,6 +1510,47 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("SHA-256 mismatch"));
+    }
+
+    #[test]
+    fn accepts_the_sf1_v1_lowercase_selection_identity_encoding() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("ir");
+        fs::create_dir(&source).unwrap();
+        synthetic_ir(&source, &[0, 100, -100]).unwrap();
+        let manifest_path = source.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        let input = SelectionIdentityInput {
+            source_sf2_sha256: manifest["source_sf2_sha256"].as_str().unwrap(),
+            program_bitmap: manifest["program_bitmap"].as_str().unwrap(),
+            percussion_bitmap: manifest["percussion_bitmap"].as_str().unwrap(),
+            melodic_bank: manifest["settings"]["melodic_bank"].as_u64().unwrap() as u16,
+            percussion_bank: manifest["settings"]["drum_bank"].as_u64().unwrap() as u16,
+            percussion_preset: manifest["settings"]["drum_preset"].as_u64().unwrap() as u16,
+            extraction_profile_version: manifest["extraction_profile_version"].as_u64().unwrap()
+                as u32,
+            sample_encoding: "pcm16",
+        };
+        let identity = hash_bytes(&serde_json::to_vec(&input).unwrap());
+        manifest["selection_identity_sha256"] = serde_json::json!(identity);
+        manifest["candidate_plugin_id"] =
+            serde_json::json!(format!("org.functone.sf2.{}", &identity[..47]));
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        LoadedIr::load(
+            &source,
+            &CompileOptions {
+                selection_index: None,
+                zone_index: None,
+                approximate: true,
+                ignore_loop: false,
+            },
+        )
+        .unwrap();
     }
 
     #[test]

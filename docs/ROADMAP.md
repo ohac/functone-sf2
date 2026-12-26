@@ -6,7 +6,7 @@ Independent SoundFont compiler work. Milestones not listed as Complete remain pl
 |---|---|---|
 | SF1 | SoundFont Analysis and Instrument Extraction | Complete |
 | SF2 | One-shot WASM Plugin Generation | Complete |
-| SF3 | Nix Builder and Reproducible Builds | Planned |
+| SF3 | Nix Builder and Reproducible Builds | Complete |
 | SF4 | Melodic Instruments, Loop and Velocity Layers | Planned |
 | SF5 | Declarative Management and GM Integration | Planned |
 
@@ -18,14 +18,15 @@ The compiler deliberately does not implement a general SF2 runtime or claim comp
 SF2 playback compatibility. SF3 will address Nix Builder integration and
 cross-environment reproducible builds.
 
-## SF3 design note
+## SF3 result
 
-Functone's current lib.mkPluginRegistry inspects a Bundle while evaluating the Nix
-expression. Feeding it the output of a Plugin-generating derivation may therefore
-require Import From Derivation (IFD). SF3 must evaluate whether to avoid IFD through
-an explicit pre-generated Registry input, or otherwise document the evaluation cost.
-This project does not modify Functone's helper.
+`lib.<system>.mkSoundFontPlugin` performs SF2 validation, extraction, planning,
+compilation, and Bundle validation in a normal derivation. The
+`lib.<system>.mkPluginRegistry` helper hashes Bundles in its build phase and
+emits the existing PM5 Registry v1 shape without IFD. Functone's existing
+`lib.mkPluginRegistry` and Plugin Host are unchanged. See
+[`SF3_COMPLETION.md`](SF3_COMPLETION.md) and [`NIX_BUILDER.md`](NIX_BUILDER.md).
 
-Sample-bearing Plugin modules and original SF2 waveform data must not be redistributed
-unless the source license explicitly permits it. Reproducible builds do not grant
-redistribution rights.
+Sample-bearing Plugin modules and original SF2 waveform data must not be
+redistributed unless the source license explicitly permits it. Reproducible
+builds do not grant redistribution rights. SF4 and SF5 remain Planned.

@@ -46,3 +46,29 @@ playback behavior are not implemented. Loop playback is rejected unless
 `--ignore-loop` is also requested. See [One-shot Plugin v1](docs/ONE_SHOT_PLUGIN_V1.md)
 for the supported conversion, resource limits, note-duration behavior, and known
 differences from complete SF2 playback.
+
+### Nix Builder (SF3)
+
+The Flake exports `lib.<system>.mkSoundFontPlugin` and
+`lib.<system>.mkPluginRegistry`. A Builder derivation runs `inspect`, `extract`,
+`compile --plan`, and `compile`, then validates the Bundle. The Registry helper
+reads generated Bundles only during its build phase, so using a Plugin
+Derivation does not require IFD. See [Nix Builder](docs/NIX_BUILDER.md) and the
+[Home Manager example](examples/home-manager-sf2-registry.nix).
+
+```nix
+ride = sf2.lib.${system}.mkSoundFontPlugin {
+  inherit pkgs;
+  soundfont = /path/to/ride.sf2;
+  drums = [ 51 ];
+  approximate = true;
+};
+registry = sf2.lib.${system}.mkPluginRegistry {
+  inherit pkgs;
+  bundles = [ ride ];
+};
+```
+
+SoundFont Sample licensing applies to extracted PCM and generated WASM. Nix
+Store paths are not encrypted, can be readable to other local users, and do not
+create a GC root on their own. The helpers do not upload Sample-bearing output.
