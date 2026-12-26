@@ -114,7 +114,10 @@ fn choose_template(entry: &CatalogEntry, zones: &[PlayableZone]) -> Result<Templ
             .unwrap_or(0);
         guest_release.clamp(12_000, 48_000)
     } else {
-        0
+        // The Host's explicit Voice Envelope requires a positive frame count.
+        // One frame is effectively no extra release at the template's 48 kHz
+        // rate, while keeping the generated Project structurally valid.
+        1
     };
     Ok(TemplateChoice {
         key,
@@ -160,9 +163,9 @@ pub fn write_template(
     } else if choice.has_loop {
         "Starter template: a looped Zone gets a 0.5 second Gate and a bounded Host release; adjust the note for the arrangement."
     } else if choice.has_guest_envelope {
-        "Starter template: the Plugin applies its SF2 Zone Volume Envelope; Host Release is zero to avoid a second release curve."
+        "Starter template: the Plugin applies its SF2 Zone Volume Envelope; Host Release is one frame to satisfy the Host envelope contract without adding a perceptible second release curve."
     } else {
-        "Starter template: one-shot Sample length determines Gate; no additional Host Release is added."
+        "Starter template: one-shot Sample length determines Gate; Host Release is one frame to satisfy the Host envelope contract."
     };
     project["metadata"]["description"] = json!(description);
     let notes = project["sequences"]["plugin_notes"]["notes"]
@@ -257,6 +260,11 @@ mod tests {
                 .len(),
             1
         );
+        assert_eq!(
+            project["graphs"]["main"]["nodes"]["voice"]["voice"]["arguments"]
+                ["envelope_release_frames"]["value"],
+            "1"
+        );
         assert!(write_template(&entry, &zones, &path).is_err());
     }
 
@@ -324,7 +332,7 @@ mod tests {
             && choice.velocity <= z.velocity_range[1]));
         assert_eq!(choice.active_zone_count, 1);
         assert_eq!(choice.gate_frames, 96);
-        assert_eq!(choice.host_release_frames, 0);
+        assert_eq!(choice.host_release_frames, 1);
     }
 
     #[test]

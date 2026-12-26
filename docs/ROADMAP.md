@@ -9,6 +9,7 @@ Independent SoundFont compiler work. Milestones not listed as Complete remain pl
 | SF3 | Nix Builder and Reproducible Builds | Complete |
 | SF4 | Melodic Instruments, Loop and Velocity Layers | Complete |
 | SF5 | Declarative Management and GM Integration | Complete |
+| SF6 | Real SoundFont Compatibility and Listening Evaluation | In progress |
 
 ## SF2 handoff
 
@@ -19,6 +20,14 @@ SF2 playback compatibility. SF3 added Nix Builder integration and
 build-time Registry generation without IFD. SF5 adds deterministic GM Catalog
 v1, independent per-selection Nix bundles, PM5 Registry composition, JSON
 discovery filters, and a non-overwriting Project v1 Source template helper.
+
+SF6 evaluates real licensed/local SoundFonts, but does not claim broad GM
+compatibility: several common melodic presets exceed current Zone or envelope
+limits. The compatibility matrix, reference comparison, available listening
+fixtures and completion conditions are in [`SF6_COMPATIBILITY_MATRIX.md`](SF6_COMPATIBILITY_MATRIX.md),
+[`SF6_LISTENING_GUIDE.md`](SF6_LISTENING_GUIDE.md), and
+[`SF6_COMPLETION.md`](SF6_COMPLETION.md). SF6 remains In progress until the
+documented compatibility gaps are addressed and evaluated.
 
 ## SF3 result
 

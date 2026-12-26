@@ -619,11 +619,19 @@ fn validate_bags(
     let final_bag = bags
         .last()
         .ok_or_else(|| format!("{label} bag table is empty"))?;
-    if final_bag.generator_id as usize != generator_count
+    // SF2 tables include a terminal generator record, so conforming files
+    // point the terminal bag at its index (count - 1). Older generated files
+    // in the wild, including our original fixtures, instead point one past the
+    // table. Both are safe slice ends; all earlier indices are still bounded
+    // below. Accept both forms to retain compatibility while validating the
+    // terminal bag against the actual table boundary.
+    let terminal_generator_index = final_bag.generator_id as usize;
+    if (terminal_generator_index != generator_count
+        && terminal_generator_index.checked_add(1) != Some(generator_count))
         || final_bag.modulator_id as usize >= modulator_count
     {
         return Err(format!(
-            "{label} terminal bag does not point to the ends of its tables"
+            "{label} terminal bag does not point to the generator-table end or terminal record"
         ));
     }
     for bag in bags {
@@ -1683,7 +1691,8 @@ pub fn bitmap_hex(bitmap: &[u8; 16]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::bitmap_hex;
+    use super::{bitmap_hex, validate_bags};
+    use soundfont::raw::Bag;
 
     #[test]
     fn bitmap_uses_little_bit_numbering_and_stable_hex() {
@@ -1697,5 +1706,33 @@ mod tests {
             reordered[number / 8] |= 1 << (number % 8);
         }
         assert_eq!(bitmap_hex(&bitmap), bitmap_hex(&reordered));
+    }
+
+    #[test]
+    fn accepts_spec_terminal_generator_index_and_legacy_one_past_index() {
+        for terminal in [2, 3] {
+            let bags = [
+                Bag {
+                    generator_id: 0,
+                    modulator_id: 0,
+                },
+                Bag {
+                    generator_id: terminal,
+                    modulator_id: 0,
+                },
+            ];
+            assert!(validate_bags(&[0, 1], &bags, 3, 1, "preset").is_ok());
+        }
+        let bad = [
+            Bag {
+                generator_id: 0,
+                modulator_id: 0,
+            },
+            Bag {
+                generator_id: 4,
+                modulator_id: 0,
+            },
+        ];
+        assert!(validate_bags(&[0, 1], &bad, 3, 1, "preset").is_err());
     }
 }

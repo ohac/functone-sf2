@@ -121,3 +121,14 @@ Project v1 starter. The generated Plugin must still be explicitly authorized
 by the Host. See [GM Catalog v1](docs/GM_CATALOG_V1.md), the
 [AI authoring guide](docs/AI_GM_AUTHORING_GUIDE.md), and the
 [SF5 completion record](docs/SF5_COMPLETION.md).
+
+### Real SoundFont evaluation (SF6)
+
+SF6 has evaluated the MIT-licensed MuseScore General v0.2 SoundFont and the
+locally available GPL-2 TimGM6mb SoundFont. Evaluation files and generated
+audio were kept outside this repository; no SoundFont samples, generated
+WASM, or WAV files are included. Several common melodic presets currently
+exceed compiler limits (Zone count or envelope timecents), so SF6 is still
+In progress. See the [compatibility matrix](docs/SF6_COMPATIBILITY_MATRIX.md),
+[listening guide](docs/SF6_LISTENING_GUIDE.md), and
+[completion record](docs/SF6_COMPLETION.md).
