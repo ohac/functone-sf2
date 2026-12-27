@@ -31,6 +31,14 @@ completion conditions are in [`SF6_COMPATIBILITY_MATRIX.md`](SF6_COMPATIBILITY_M
 [`SF6_COMPLETION.md`](SF6_COMPLETION.md). SF6 remains In progress until the
 documented compatibility gaps are addressed and evaluated.
 
+The post-SF6.1 pitch review corrected the signed `chPitchCorrection` playback
+offset and fixed relative IR roots in multi-Zone Sample processing. Real
+TimGM6mb output, prior Muse measurements, Bundle migration, and remaining Fuel
+observations are in
+[`PITCH_CORRECTION_COMPATIBILITY.md`](PITCH_CORRECTION_COMPATIBILITY.md).
+SF3/Vorbis-compressed SoundFonts remain unsupported and are a future
+compatibility candidate; this compiler does not download or decode them.
+
 ## SF3 result
 
 `lib.<system>.mkSoundFontPlugin` performs SF2 validation, extraction, planning,

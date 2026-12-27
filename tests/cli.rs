@@ -420,6 +420,45 @@ fn sm24_is_preserved_as_interleaved_pcm24() {
 }
 
 #[test]
+fn extraction_preserves_signed_sample_pitch_correction_from_synthetic_sf2() {
+    let temp = tempdir().unwrap();
+    for correction in [0_i8, 49, -47] {
+        let input = temp.path().join(format!("pitch-{correction}.sf2"));
+        let mut bytes = synthetic_sf2_with_sm24(false);
+        let shdr = bytes
+            .windows(4)
+            .position(|window| window == b"shdr")
+            .unwrap();
+        // First Sample Header: chunk header + fixed name + five u32 fields
+        // + Original Pitch byte, followed by signed chPitchCorrection.
+        bytes[shdr + 8 + 41] = correction as u8;
+        fs::write(&input, bytes).unwrap();
+        let output_dir = temp.path().join(format!("ir-{correction}"));
+        let output = cli()
+            .args([
+                "extract",
+                input.to_str().unwrap(),
+                "--programs",
+                "0",
+                "--output",
+                output_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(output_dir.join("manifest.json")).unwrap()).unwrap();
+        let zone = &manifest["selections"][0]["zones"][0];
+        assert_eq!(zone["sample_header"]["pitch_correction"], correction);
+        assert_eq!(manifest["samples"][0]["pitch_correction"], correction);
+    }
+}
+
+#[test]
 fn invalid_sample_bounds_and_concurrent_output_are_handled_safely() {
     let temp = tempdir().unwrap();
     let malformed = temp.path().join("invalid-sample.sf2");

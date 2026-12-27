@@ -10,8 +10,8 @@ use std::{
 };
 
 const IR_SCHEMA_VERSION: u32 = 1;
-const ENGINE_VERSION: &str = "sf4-zone-engine-1";
-const MULTI_ZONE_ENGINE_VERSION: &str = "sf4-multizone-engine-2";
+const ENGINE_VERSION: &str = "sf4-zone-engine-2";
+const MULTI_ZONE_ENGINE_VERSION: &str = "sf4-multizone-engine-3";
 const ABI_VERSION: u32 = 1;
 const MAX_IR_JSON_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL_SAMPLE_WAV_BYTES: u64 = 512 * 1024 * 1024;
@@ -406,6 +406,16 @@ struct RuntimeZone {
 
 impl LoadedIr {
     fn load(root: &Path, options: &CompileOptions) -> Result<Self, String> {
+        let metadata = fs::symlink_metadata(root)
+            .map_err(|error| format!("cannot inspect IR directory: {error}"))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err("IR input must be a real directory, not a symlink".into());
+        }
+        // Downstream multi-zone and downmix helpers compare canonical sample
+        // paths with this root. Canonicalize once here so relative CLI paths
+        // use the same safe boundary checks as absolute paths.
+        let root = fs::canonicalize(root)
+            .map_err(|error| format!("cannot resolve IR directory: {error}"))?;
         if options.all_zones || options.downmix_stereo {
             if options.all_zones && options.zone_index.is_some() {
                 return Err("--all-zones conflicts with --zone-index".into());
@@ -418,7 +428,7 @@ impl LoadedIr {
                 options.zone_index.unwrap_or(0)
             };
             first_options.zone_index = Some(selection_zone_count);
-            let mut loaded = Self::load_one(root, &first_options, true, true)?;
+            let mut loaded = Self::load_one(&root, &first_options, true, true)?;
             let selection_count = loaded.selection.zones.len();
             if selection_count == 0 || selection_count > MAX_ZONE_COUNT {
                 return Err(format!(
@@ -450,7 +460,7 @@ impl LoadedIr {
                 } else {
                     let mut zone_options = first_options.clone();
                     zone_options.zone_index = Some(index);
-                    Self::load_one(root, &zone_options, false, true)?
+                    Self::load_one(&root, &zone_options, false, true)?
                 };
                 ignored_features.extend(zone.ignored_features.iter().cloned());
                 source_sample_ids.insert(zone.sample.sample_index);
@@ -477,7 +487,7 @@ impl LoadedIr {
                     for companion_index in companion_indices.iter().copied() {
                         let mut companion_options = first_options.clone();
                         companion_options.zone_index = Some(companion_index);
-                        let companion = Self::load_one(root, &companion_options, false, true)?;
+                        let companion = Self::load_one(&root, &companion_options, false, true)?;
                         if same_stereo_layer_config(
                             &zone.runtime_zones[0],
                             &companion.runtime_zones[0],
@@ -500,7 +510,7 @@ impl LoadedIr {
                     }
                 }
                 append_runtime_zone(
-                    root,
+                    &root,
                     &zone,
                     &mut sample_storage,
                     &mut sample_offsets,
@@ -515,7 +525,7 @@ impl LoadedIr {
             loaded.downmix_stereo = options.downmix_stereo;
             return Ok(loaded);
         }
-        Self::load_one(root, options, true, false)
+        Self::load_one(&root, options, true, false)
     }
 
     fn clone_for_zone(&self) -> Self {
@@ -784,8 +794,7 @@ impl LoadedIr {
         }
         let coarse = generator_value(&zone, 51).unwrap_or(0);
         let fine = generator_value(&zone, 52).unwrap_or(0);
-        let tuning_cents = f64::from(coarse) * 100.0 + f64::from(fine)
-            - f64::from(zone.sample_header.pitch_correction);
+        let tuning_cents = resolved_tuning_cents(coarse, fine, zone.sample_header.pitch_correction);
         if !(-12_800.0..=12_800.0).contains(&tuning_cents) {
             return Err("resolved tuning exceeds supported bounds".into());
         }
@@ -2085,6 +2094,18 @@ fn find_generator(generators: &[IrGenerator], operator: u16) -> Option<&IrGenera
         .find(|generator| generator.operator == operator)
 }
 
+/// Total playback tuning offset in cents for one Zone.
+///
+/// The Sample Header `chPitchCorrection` is, per the SF2 specification,
+/// "a pitch correction in cents that should be applied to the sample on
+/// playback" (a sample recorded 4 cents sharp carries a correction of
+/// -4), so it is *added* with its sign, exactly like the coarseTune and
+/// fineTune generators. Subtracting it doubles the recorded pitch error
+/// instead of cancelling it.
+fn resolved_tuning_cents(coarse_tune: i32, fine_tune: i32, pitch_correction: i8) -> f64 {
+    f64::from(coarse_tune) * 100.0 + f64::from(fine_tune) + f64::from(pitch_correction)
+}
+
 fn generator_value(zone: &IrZone, operator: u16) -> Option<i32> {
     let instrument = find_generator(&zone.instrument_local_generators, operator)
         .or_else(|| find_generator(&zone.instrument_global_generators, operator));
@@ -2238,6 +2259,192 @@ fn write_new(path: PathBuf, bytes: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn pitch_correction_is_added_with_its_sign() {
+        // SF2: chPitchCorrection is applied on playback with its sign
+        // (recorded 4 cents sharp -> correction -4 -> play 4 cents flat).
+        assert_eq!(resolved_tuning_cents(0, 0, -4), -4.0);
+        assert_eq!(resolved_tuning_cents(0, 0, 49), 49.0);
+        assert_eq!(resolved_tuning_cents(1, -15, 0), 85.0);
+        assert_eq!(resolved_tuning_cents(-2, 30, -47), -217.0);
+    }
+
+    fn set_synthetic_pitch_metadata(root: &Path, pitch_correction: i8, coarse: i16, fine: i16) {
+        for name in ["manifest.json", "instruments.json"] {
+            let path = root.join(name);
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let zone = &mut document["selections"][0]["zones"][0];
+            zone["sample_header"]["pitch_correction"] = serde_json::json!(pitch_correction);
+            zone["instrument_local_generators"] = serde_json::json!([
+                {"operator": 51, "amount": {"kind": "signed", "value": coarse}},
+                {"operator": 52, "amount": {"kind": "signed", "value": fine}}
+            ]);
+            if name == "manifest.json" {
+                document["samples"][0]["pitch_correction"] = serde_json::json!(pitch_correction);
+            }
+            fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+        }
+    }
+
+    fn read_pcm24(bytes: &[u8]) -> Vec<i32> {
+        assert_eq!(&bytes[..4], b"RIFF");
+        bytes[44..]
+            .chunks_exact(3)
+            .map(|sample| {
+                let raw = u32::from(sample[0])
+                    | (u32::from(sample[1]) << 8)
+                    | (u32::from(sample[2]) << 16);
+                ((raw << 8) as i32) >> 8
+            })
+            .collect()
+    }
+
+    fn estimate_positive_crossing_hz(samples: &[i32], sample_rate: u32) -> f64 {
+        let start = 1_000;
+        let end = samples
+            .iter()
+            .rposition(|sample| sample.abs() > 1_000)
+            .unwrap_or(samples.len())
+            .saturating_sub(1_000);
+        let crossings = samples[start..end]
+            .windows(2)
+            .filter(|pair| pair[0] <= 0 && pair[1] > 0)
+            .count();
+        crossings as f64 * f64::from(sample_rate) / (end - start) as f64
+    }
+
+    #[test]
+    fn relative_ir_root_works_for_multizone_plan_and_absolute_root_remains_valid() {
+        let source = TempDir::new_in(".").unwrap();
+        synthetic_ir(source.path(), &[0, 100, -100]).unwrap();
+        let options = CompileOptions {
+            selection_index: None,
+            zone_index: None,
+            all_zones: true,
+            approximate: true,
+            ignore_loop: false,
+            downmix_stereo: false,
+        };
+        let relative = source
+            .path()
+            .strip_prefix(std::env::current_dir().unwrap())
+            .unwrap();
+        assert!(!relative.is_absolute());
+        assert_eq!(plan(relative, &options).unwrap().zone_count, 1);
+        assert_eq!(plan(source.path(), &options).unwrap().zone_count, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_ir_root_does_not_weaken_sample_symlink_rejection() {
+        use std::os::unix::fs::symlink;
+
+        let source = TempDir::new_in(".").unwrap();
+        synthetic_ir(source.path(), &[0, 100, -100]).unwrap();
+        let outside = source.path().join("outside.wav");
+        fs::copy(source.path().join("samples/sample-00000.wav"), &outside).unwrap();
+        fs::remove_file(source.path().join("samples/sample-00000.wav")).unwrap();
+        symlink(&outside, source.path().join("samples/sample-00000.wav")).unwrap();
+        let relative = source
+            .path()
+            .strip_prefix(std::env::current_dir().unwrap())
+            .unwrap();
+        let error = plan(
+            relative,
+            &CompileOptions {
+                selection_index: None,
+                zone_index: None,
+                all_zones: true,
+                approximate: true,
+                ignore_loop: false,
+                downmix_stereo: false,
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("may not contain symlinks"));
+    }
+
+    #[test]
+    fn pitch_correction_synthetic_tone_is_verified_through_plugin_host() {
+        let Ok(host) = std::env::var("SF2_FUNCTONE_BIN") else {
+            return;
+        };
+        for (correction, coarse, fine) in
+            [(0_i8, 0_i16, 0_i16), (49, 0, 0), (-47, 0, 0), (33, 1, -15)]
+        {
+            let total = resolved_tuning_cents(coarse.into(), fine.into(), correction);
+            let source_hz = 440.0 * 2.0_f64.powf(-total / 1200.0);
+            let pcm = (0..48_000)
+                .map(|frame| {
+                    (15_000.0 * (std::f64::consts::TAU * source_hz * frame as f64 / 48_000.0).sin())
+                        .round() as i16
+                })
+                .collect::<Vec<_>>();
+            let source = TempDir::new().unwrap();
+            synthetic_ir(source.path(), &pcm).unwrap();
+            set_synthetic_pitch_metadata(source.path(), correction, coarse, fine);
+            let bundle = source.path().join("pitch-plugin");
+            let result = compile(
+                source.path(),
+                &bundle,
+                &CompileOptions {
+                    selection_index: None,
+                    zone_index: None,
+                    all_zones: false,
+                    approximate: true,
+                    ignore_loop: false,
+                    downmix_stereo: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(result.plan.zone_ranges[0].effective_frames, 48_000);
+            let loaded = LoadedIr::load(
+                source.path(),
+                &CompileOptions {
+                    selection_index: None,
+                    zone_index: None,
+                    all_zones: false,
+                    approximate: true,
+                    ignore_loop: false,
+                    downmix_stereo: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(loaded.tuning_cents, total);
+            let wav = source.path().join("pitch-test.wav");
+            let output = Command::new(&host)
+                .args(["plugin", "test"])
+                .arg(&bundle)
+                .args([
+                    "--sample-rate",
+                    "48000",
+                    "--frames",
+                    "48000",
+                    "--frequency",
+                    "440",
+                    "--velocity",
+                    "1",
+                    "--seed",
+                    "0",
+                    "-o",
+                ])
+                .arg(&wav)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let samples = read_pcm24(&fs::read(wav).unwrap());
+            let measured = estimate_positive_crossing_hz(&samples, 48_000);
+            let cents_error = 1200.0 * (measured / 440.0).log2();
+            assert!(cents_error.abs() < 3.0, "correction={correction}, coarse={coarse}, fine={fine}, measured={measured:.3} Hz ({cents_error:+.2} cents)");
+            eprintln!("synthetic Plugin pitch: correction={correction}, coarse={coarse}, fine={fine}, measured={measured:.3} Hz, error={cents_error:+.2} cents");
+        }
+    }
 
     fn synthetic_ir(root: &Path, pcm: &[i16]) -> Result<(), String> {
         let samples_dir = root.join("samples");

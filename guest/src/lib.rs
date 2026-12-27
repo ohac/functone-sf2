@@ -715,8 +715,8 @@ mod tests {
     use super::MAX_ZONE_DESCRIPTORS;
     use super::{
         envelope_gain, finish_layer_mix_q28, midi_key_from_frequency, midi_velocity,
-        next_sample_index, playback_position, q60_layer_contribution, select_active_zones,
-        zone_matches, ZoneDescriptor,
+        next_sample_index, playback_increment_for, playback_position, q60_layer_contribution,
+        select_active_zones, zone_matches, ZoneDescriptor,
     };
 
     fn zone(key_range: [u8; 2], velocity_range: [u8; 2]) -> ZoneDescriptor {
@@ -838,6 +838,37 @@ mod tests {
         }
         assert_eq!(midi_key_from_frequency(0.0), None);
         assert_eq!(midi_key_from_frequency(f64::NAN), None);
+    }
+
+    #[test]
+    fn playback_pitch_step_applies_signed_correction_generators_and_sample_rate() {
+        let q32 = 4_294_967_296.0;
+        let step = |frequency, output_rate, root, scale, tuning, sample_rate| {
+            playback_increment_for(
+                frequency,
+                output_rate,
+                root,
+                scale,
+                tuning,
+                sample_rate,
+            )
+            .unwrap() as f64
+                / q32
+        };
+        let cents = |ratio: f64| 1200.0 * ratio.log2();
+
+        assert!((step(440.0, 48_000, 69, 100.0, 0.0, 48_000) - 1.0).abs() < 1e-9);
+        assert!((cents(step(440.0, 48_000, 69, 100.0, 49.0, 48_000)) - 49.0).abs() < 0.001);
+        assert!((cents(step(440.0, 48_000, 69, 100.0, -47.0, 48_000)) + 47.0).abs() < 0.001);
+        assert!((cents(step(440.0, 48_000, 69, 100.0, 118.0, 48_000)) - 118.0).abs() < 0.001);
+        assert!(
+            (step(440.0, 48_000, 60, 100.0, 0.0, 48_000)
+                - 2.0_f64.powf(9.0 / 12.0))
+            .abs()
+                < 1e-9
+        );
+        assert!((step(880.0, 48_000, 69, 0.0, 0.0, 48_000) - 1.0).abs() < 1e-9);
+        assert!((step(440.0, 48_000, 69, 100.0, 0.0, 44_100) - 0.91875).abs() < 1e-9);
     }
 
     #[test]

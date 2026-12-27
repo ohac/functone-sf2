@@ -12,6 +12,29 @@ functone-sf2 compile ./ride-ir --approximate --output ./ride-plugin
 
 The CLI never downloads SoundFonts. External SoundFont files are untrusted input and are not included in this repository. Extracted Samples retain their original sample rate and level. Output directories must not already exist.
 
+Guest compilation uses Rust 1.85.1 and `wasm32-unknown-unknown`; the Nix
+development shell and packaged CLI provide that pinned toolchain. A CLI built
+with another supported Rust version can still inspect/extract, but `compile`
+rejects a different `rustc` found on `PATH` rather than silently changing the
+Guest build identity. Run compilation through `nix develop` or the Nix package.
+See [pitch correction and compatibility](docs/PITCH_CORRECTION_COMPATIBILITY.md)
+for the signed SF2 Sample Header correction and existing-Bundle migration.
+
+When upgrading from a Bundle built before the signed pitch correction fix,
+reuse its intact IR and compile to a new directory. For an all-Zone selection:
+
+```sh
+functone-sf2 compile ./instrument-ir --selection-index 0 --all-zones \
+  --approximate --output ./instrument-corrected-v2
+functone plugin inspect ./instrument-corrected-v2 --json
+functone plugin install ./instrument-corrected-v2
+```
+
+The new engine identity produces a new Plugin ID. Update Project nodes with the
+new ID and `plugin.json` Module SHA-256. Existing installed Bundles and
+Projects are left untouched; no re-extraction is required while the IR is
+available.
+
 Run `nix develop`, then `cargo test`, `cargo fmt --all --check`, and
 `cargo clippy --all-targets --all-features -- -D warnings`. `nix build` packages
 the native CLI together with the Guest source and pinned Rust/WASM toolchain used

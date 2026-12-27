@@ -120,6 +120,30 @@ No licensed real-world SF2 was present or downloaded. These results establish
 implementation behavior on synthetic data, not sound quality or broad
 compatibility with external SoundFonts.
 
+## Post-SF6.1 pitch and path compatibility review
+
+After SF6.1, the Muse-authored `f667956bbdddeb18280960f0001273c2829989f7`
+patch supplied for this review was applied. `chPitchCorrection` is now added
+with its signed value, and zero correction remains zero. New synthetic tests
+cover signed corrections, tuning generator combinations, extracted IR fields,
+and measured real ABI v1 Guest output. The correction also has a dedicated
+[compatibility record](PITCH_CORRECTION_COMPATIBILITY.md), including local
+TimGM6mb per-Program and per-note measurements.
+
+The compiler now canonicalizes and validates the IR root before passing it to
+multi-Zone/Stereo Sample helpers. Relative and absolute compile paths work;
+Sample traversal and symlink rejection remain in force. Single- and
+multi-Zone engine identity labels advanced to distinguish new recompiles.
+Existing IR v1 can be recompiled without re-extraction, but old installed
+Bundles and Projects are not changed automatically.
+
+The same real Host test found the TimGM Strings CLP Fuel limit is exceeded in
+`process`, not `create`: 10M Fuel fails on a 2,048-frame Process call, while an
+explicit 100M per-call budget completes. The SF2 Guest does not copy or hash
+PCM during Create. Project-level Fuel configuration remains a Functone Host
+responsibility and was not changed here. Fuel and Module compilation results
+are recorded in the compatibility document.
+
 ## Deferred to SF3 and known limits
 
 - Cross-host/toolchain bit-identical builds and a Nix SoundFont-to-Bundle Builder.
